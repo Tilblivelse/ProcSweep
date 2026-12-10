@@ -1,6 +1,6 @@
 # Developing ProcSweep
 
-## Alpha gate (before announcing the repo)
+## Release checklist
 - [x] `powershell -ExecutionPolicy Bypass -File .\tools\Check.ps1` passes (parses every script, then runs Pester) - 32/32 on 2026-12-10
 - [ ] `Invoke-ScriptAnalyzer .\ProcSweep.ps1 -Severity Error,Warning` clean (or justified)
 - [x] `Invoke-Pester .\tests -Output Detailed` passes (Pester 5: `Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck -Scope CurrentUser`)
@@ -14,7 +14,8 @@
 - [x] Run the generated `undo.ps1`; traces come back (covered by the CI end-to-end test)
 - [ ] `tools\Update-Intel.ps1` runs on Windows PowerShell 5.1
 - [ ] YARA run with YARA Forge core rules on the VM (file and memory)
-- [ ] Remove the alpha warning from README.md
+- [x] Alpha warning replaced by beta status (0.5.0-beta)
+- [ ] 1.0: YARA run, Update-Intel run, ScriptAnalyzer clean, a few weeks of real use without false kills
 
 ## Roadmap
 1. Atomic Red Team coverage run in a VM; record detected / missed per ATT&CK technique in `docs/coverage.md`

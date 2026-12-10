@@ -82,7 +82,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:DotSourced = $MyInvocation.InvocationName -eq '.'   # tests dot-source the script to load functions only
-$script:Version = '0.4.1-alpha'
+$script:Version = '0.5.0-beta'
 
 # ---------------------------------------------------------------------------------------------
 #  Elevation

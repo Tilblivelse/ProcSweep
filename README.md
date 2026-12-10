@@ -1,6 +1,8 @@
 # ProcSweep
 
-> **Status: alpha, not yet tested on real systems.** Use report-only mode. Do not run `-Kill` or `-Fix` on a machine you care about until this warning is gone.
+[![tests](https://github.com/Tilblivelse/ProcSweep/actions/workflows/test.yml/badge.svg)](https://github.com/Tilblivelse/ProcSweep/actions/workflows/test.yml)
+
+> **Status: beta.** Detection is tested on a real Windows 11 PC, and kill / fix / quarantine / undo pass an automated end-to-end test on a fresh Windows VM on every push. Scoring is heuristic: start in report-only mode and check findings (VirusTotal links are in the report) before using `-Kill` or `-Fix`.
 
 ProcSweep is a PowerShell tool for Windows that finds malicious processes, persistence and security tampering. It scores everything by behaviour and explains each hit. It changes nothing unless you ask it to, and every change it makes can be undone.
 

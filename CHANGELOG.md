@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0-beta
+- Promoted to beta: report-only runs on a real Windows 11 PC show no false alarms from the 0.4 detection, and the end-to-end test (kill, fix, quarantine, undo) passes on a fresh Windows VM via GitHub Actions.
+- README: beta status and test badge.
+
 ## 0.4.1-alpha
 - Fix: a process that could not be killed was left suspended. It is now resumed.
 - Tests: hidden `-TestScope` limits kill/fix/quarantine to the planted traces, so the CI test cannot hit the runner's own processes (it did, freezing the job); test trace 2 creates the Run key if missing.
