@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/Tilblivelse/ProcSweep/actions/workflows/test.yml/badge.svg)](https://github.com/Tilblivelse/ProcSweep/actions/workflows/test.yml)
 
-> **Status: beta.** Detection is tested on a real Windows 11 PC, and kill / fix / quarantine / undo pass an automated end-to-end test on a fresh Windows VM on every push. Scoring is heuristic: start in report-only mode and check findings (VirusTotal links are in the report) before using `-Kill` or `-Fix`.
+> **Status: beta.** Detection is tested on a real Windows 11 PC, and kill / fix / quarantine / undo pass an automated end-to-end test on a fresh Windows VM on every push. Scoring is heuristic: start in report-only mode and check findings (VirusTotal links are in the report) before using `-Kill` or `-Fix`. The optional YARA and MalwareBazaar engines and `tools/Update-Intel.ps1` are **experimental**.
 
 ProcSweep is a PowerShell tool for Windows that finds malicious processes, persistence and security tampering. It scores everything by behaviour and explains each hit. It changes nothing unless you ask it to, and every change it makes can be undone.
 
@@ -66,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File .\ProcSweep.ps1 -Kill -Fix
 | `-YaraPath` | | Path to `yara64.exe` |
 | `-YaraRules` | | Path to a `.yar` rules file or compiled `.yarc` |
 
-**Optional extra engines** (both off by default):
+**Optional extra engines** (both off by default, experimental):
 
 - *Hash reputation:* get a free Auth-Key at [auth.abuse.ch](https://auth.abuse.ch), then store it once as a user environment variable named `MALWAREBAZAAR_KEY` (Windows Settings > System > About > Advanced system settings > Environment Variables), open a new window and add `-HashLookup`. Only file hashes are sent.
 - *YARA:* download `yara64.exe` from the [YARA releases](https://github.com/VirusTotal/yara/releases) and a rule set such as YARA Forge core, then add `-YaraPath <path to yara64.exe> -YaraRules <path to rules .yar>`.
@@ -109,6 +109,14 @@ See [DEVELOPING.md](DEVELOPING.md). Unit tests: `Invoke-Pester .\tests`. End-to-
 ## Credits
 
 Vulnerable-driver data from the [LOLDrivers](https://github.com/magicsword-io/LOLDrivers) project (Apache-2.0). Hash reputation from abuse.ch MalwareBazaar.
+
+## Stability
+
+Beta: parameters, exit codes (0 / 1 / 2) and the `findings.json` layout may still change. From 1.0 they will only change in a new major version.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report vulnerabilities privately and how to verify releases.
 
 ## License
 

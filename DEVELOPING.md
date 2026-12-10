@@ -15,7 +15,8 @@
 - [ ] `tools\Update-Intel.ps1` runs on Windows PowerShell 5.1
 - [ ] YARA run with YARA Forge core rules on the VM (file and memory)
 - [x] Alpha warning replaced by beta status (0.5.0-beta)
-- [ ] 1.0: YARA run, Update-Intel run, ScriptAnalyzer clean, a few weeks of real use without false kills
+- [ ] 1.0: YARA run, Update-Intel run, real MalwareBazaar lookup, ScriptAnalyzer clean, report-only runs on 2-3 other PCs, a few weeks of real use without false kills
+- [ ] Repo hardening still open: commit signing with YubiKey, branch/tag rulesets, private vulnerability reporting, secret scanning
 
 ## Roadmap
 1. Atomic Red Team coverage run in a VM; record detected / missed per ATT&CK technique in `docs/coverage.md`

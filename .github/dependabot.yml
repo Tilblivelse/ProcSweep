@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Proposes updates for the pinned GitHub Actions (as pull requests you review)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

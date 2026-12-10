@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0-beta
+- Optional YARA and MalwareBazaar engines and `tools/Update-Intel.ps1` marked experimental (not yet verified on a real run).
+- README: stability note (interface frozen from 1.0).
+- Repo: GitHub Actions pinned to commit SHAs, Dependabot for action updates, SECURITY.md with private reporting.
+
 ## 0.5.1-beta
 - The one-line command that starts ProcSweep is no longer reported as suspicious PowerShell (PowerShell logs `-ExecutionPolicy Bypass` itself). Longer or chained commands are still reported.
 - `-HashLookup` refuses placeholder or malformed keys instead of sending them.
