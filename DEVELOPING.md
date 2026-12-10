@@ -6,11 +6,12 @@
 - [x] `Invoke-Pester .\tests -Output Detailed` passes (Pester 5: `Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck -Scope CurrentUser`)
 - [x] Report-only run on a personal Windows 11 machine; tune false positives (0.3.1-0.3.4)
 - [ ] Clean Windows VM baseline: report-only should list almost nothing at score 70+
-- [ ] GitHub Actions run green (`.github/workflows/test.yml`: unit tests + end-to-end on a fresh Windows VM)
+- [x] GitHub Actions run green (`.github/workflows/test.yml`: unit tests + end-to-end on a fresh Windows VM) - 0.4.1, 2026-12-10
 - [ ] (optional, Pro only) Windows Sandbox end-to-end: `tests\Invoke-SandboxTest.ps1` (via a .wsb file) plants traces, runs `-Kill -Fix -Quarantine -Force`, runs `undo.ps1`, all checks PASS
 - [ ] (alternative) VM snapshot: `tests\Invoke-TestTraces.ps1 -Plant`, then `ProcSweep.ps1 -Kill -Fix -Quarantine -Force`; all 7 traces handled
-- [ ] Check that Defender does not flag `ProcSweep.ps1` or the tests on load (AMSI); open `report.html` and check it renders
-- [ ] Run the generated `undo.ps1`; traces 2-7 come back; then `Invoke-TestTraces.ps1 -Remove`
+- [x] Check that Defender does not flag `ProcSweep.ps1` or the tests on load (AMSI); open `report.html` and check it renders
+- [x] Report-only run of 0.4.x (memory scan, browser and remote-access checks) on a personal PC; no new false positives (0.4.1)
+- [x] Run the generated `undo.ps1`; traces come back (covered by the CI end-to-end test)
 - [ ] `tools\Update-Intel.ps1` runs on Windows PowerShell 5.1
 - [ ] YARA run with YARA Forge core rules on the VM (file and memory)
 - [ ] Remove the alpha warning from README.md
