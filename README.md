@@ -10,7 +10,9 @@ It is inspired by tools like RKill, but takes a different approach: preview firs
 
 **Processes.** Broken, missing or untrusted signatures. Running from Temp, AppData roots, Public, the Recycle Bin or alternate data streams. System-binary masquerading and look-alike names. Wrong parents for system processes. Office/PDF apps spawning shells. Encoded or downloading PowerShell. LOLBin abuse (mshta, regsvr32, certutil, rundll32, bitsadmin, wmic). Ransomware commands (shadow-copy deletion, log wiping). Unsigned DLLs loaded from user folders. Internet connections.
 
-**Persistence.** Run/RunOnce keys (all loaded users), Startup folders, scheduled tasks, services, drivers, WMI event subscriptions, IFEO debugger hijacks, SilentProcessExit, accessibility backdoors (sethc, utilman), Winlogon Shell/Userinit/Taskman, AppInit/AppCert DLLs, BootExecute, LSA packages, netsh helpers, per-user COM hijacks, recently dropped executables.
+**Persistence.** Run/RunOnce keys (all loaded users), Startup folders, scheduled tasks, services, drivers, WMI event subscriptions, IFEO debugger hijacks, SilentProcessExit, accessibility backdoors (sethc, utilman), Winlogon Shell/Userinit/Taskman, AppInit/AppCert DLLs, BootExecute, LSA packages, netsh helpers, Active Setup, print monitors, time providers, screensavers, PowerShell profiles, per-user COM hijacks, recently dropped executables.
+
+**History.** Microsoft Defender detections (30 days), script blocks PowerShell itself logged as suspicious, services installed in the last 7 days, cleared event logs.
 
 **Tampering.** Task Manager/Regedit/CMD policies, Defender policies, exclusions and real-time protection, file associations, hosts file, proxy/PAC, DNS, firewall, UAC, test signing, security services, deleted Safe Mode keys.
 
@@ -33,7 +35,9 @@ Each process and autostart entry collects points from independent signals: signa
 
 ## Usage
 
-Run from a PowerShell window. It asks for administrator rights itself.
+**Easiest:** double-click `ProcSweep.cmd`. It runs in report-only mode, asks for administrator rights, and opens `report.html` when it finishes.
+
+From a PowerShell window:
 
 ```powershell
 # Report only (default, changes nothing)
@@ -45,14 +49,15 @@ powershell -ExecutionPolicy Bypass -File .\ProcSweep.ps1 -Kill -Fix
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `-Kill` | off | Terminate processes scoring at or above `-KillScore`, plus their children, then kill respawns for 9 s |
+| `-Kill` | off | Suspend, then terminate processes scoring at or above `-KillScore`, plus their children; kills respawns for 9 s |
+| `-Quarantine` | off | With `-Kill`: move killed non-Microsoft executables to `backup\quarantine` as `<sha256>.bin` |
 | `-Fix` | off | Repair findings scoring at or above `-KillScore` |
 | `-Force` | off | Skip the YES confirmations |
 | `-Quick` | off | Skip DLL scan, COM hijacks and dropped-file sweep |
 | `-KillScore` | 70 | Action threshold |
 | `-ReportScore` | 30 | Listing threshold |
 | `-TrustPath` | | Semicolon-separated folders to treat as trusted, e.g. `'D:\Dev;C:\Tools'` |
-| `-OutDir` | `Desktop\ProcSweep` | Log folder |
+| `-OutDir` | `%USERPROFILE%\ProcSweep-Reports` | Log folder (kept out of OneDrive on purpose) |
 | `-NoElevate` | off | Do not relaunch as administrator |
 | `-NoIntel` | off | Skip the LOLDrivers check |
 | `-HashLookup` | off | MalwareBazaar lookup; needs a free abuse.ch Auth-Key in the user environment variable `MALWAREBAZAAR_KEY` |
@@ -69,23 +74,28 @@ Refresh the driver list with `tools\Update-Intel.ps1`.
 
 ## Output
 
-Each run writes to `Desktop\ProcSweep\<timestamp>\`:
+Each run writes to `%USERPROFILE%\ProcSweep-Reports\<timestamp>\`:
 
+- `report.html`: readable report with ATT&CK and VirusTotal links
 - `report.txt`: everything shown on screen
 - `findings.json`: machine-readable results
 - `backup\` and `undo.ps1`: only when changes were made
 
+Exit codes: `0` nothing to report, `1` items to review, `2` high-score items remain. Useful for scheduled runs.
+
 ## Safety design
 
 - Report-only by default; actions need `-Kill`/`-Fix` and a typed `YES`.
-- Never kills its own process tree or verified Windows system processes.
-- Registry keys are exported before changes. Tasks and services are disabled, not deleted. Startup files are moved, not deleted.
+- Never kills its own process tree or verified Windows system processes, and re-checks each PID's start time so a reused PID is never hit.
+- Targets are suspended before they are killed, so watchdog pairs cannot restart each other.
+- Registry keys are exported before changes. Tasks and services are disabled, not deleted. Startup files and quarantined executables are moved, not deleted.
 - On domain-joined PCs, policy settings are reported but not auto-fixed.
 
 ## Limitations
 
 - Heuristic scoring produces false positives. Check findings (the report includes VirusTotal links) before acting.
 - Malware that blocks `powershell.exe` stops ProcSweep from running at all.
+- Detection keywords in the script are written as regex character classes (`ams[i]utils`) so AMSI and script-block logging do not mistake ProcSweep for an attack script. Some antivirus products may still flag it; check before whitelisting.
 - Requires Windows PowerShell 5.1 and a working WMI/CIM layer.
 - Not a replacement for an antivirus or EDR. Follow up with a full scan.
 - Do not run on managed work devices; leave those to your IT or security team.

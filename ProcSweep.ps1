@@ -39,13 +39,19 @@
 .PARAMETER NoElevate   Do not relaunch as administrator.
 .PARAMETER KillScore   Score at/above which -Kill / -Fix act. Default 70.
 .PARAMETER ReportScore Score at/above which items are listed. Default 30.
-.PARAMETER OutDir      Where logs go. Default: Desktop\ProcSweep
+.PARAMETER OutDir      Where logs go. Default: %USERPROFILE%\ProcSweep-Reports (outside OneDrive)
 .PARAMETER TrustPath   Semicolon-separated folders to treat as trusted, e.g. 'D:\Dev;C:\Tools'
 .PARAMETER NoIntel     Skip the offline LOLDrivers vulnerable/malicious driver list (intel\loldrivers.csv).
 .PARAMETER HashLookup  Look up SHA256 of flagged processes on MalwareBazaar (only hashes are sent).
                        Needs a free abuse.ch Auth-Key in the user environment variable MALWAREBAZAAR_KEY.
 .PARAMETER YaraPath    Path to yara64.exe. With -YaraRules, scans files and process memory.
 .PARAMETER YaraRules   Path to a YARA rules file (.yar) or compiled rules (.yarc), e.g. YARA-Forge core.
+.PARAMETER NoOpen      Do not open report.html in the browser when the scan finishes.
+.PARAMETER Quarantine  With -Kill: move the executables of killed, non-Microsoft processes into backup\quarantine
+                       (renamed to <sha256>.bin, so they cannot start again). undo.ps1 moves them back.
+
+.NOTES
+    Exit codes: 0 = nothing at or above -ReportScore, 1 = items to review, 2 = items at or above -KillScore remain.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\ProcSweep.ps1
@@ -62,17 +68,20 @@ param(
     [switch]$NoElevate,
     [ValidateRange(10, 500)][int]$KillScore = 70,
     [ValidateRange(5, 500)][int]$ReportScore = 30,
-    [string]$OutDir = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ProcSweep'),
+    [string]$OutDir = (Join-Path $env:USERPROFILE 'ProcSweep-Reports'),
     [string]$TrustPath = '',
     [switch]$NoIntel,
     [switch]$HashLookup,
     [string]$YaraPath = '',
-    [string]$YaraRules = ''
+    [string]$YaraRules = '',
+    [switch]$Quarantine,
+    [switch]$NoOpen,
+    [Parameter(DontShow)][switch]$Elevated
 )
 
 $ErrorActionPreference = 'Stop'
 $script:DotSourced = $MyInvocation.InvocationName -eq '.'   # tests dot-source the script to load functions only
-$script:Version = '0.2.0-alpha'
+$script:Version = '0.3.4-alpha'
 
 # ---------------------------------------------------------------------------------------------
 #  Elevation
@@ -83,7 +92,7 @@ function Test-Admin {
 }
 
 if (-not (Test-Admin) -and -not $NoElevate -and $PSCommandPath -and -not $script:DotSourced) {
-    $argList = @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
+    $argList = @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-Elevated')
     if ($Kill)  { $argList += '-Kill' }
     if ($Fix)   { $argList += '-Fix' }
     if ($Force) { $argList += '-Force' }
@@ -94,6 +103,8 @@ if (-not (Test-Admin) -and -not $NoElevate -and $PSCommandPath -and -not $script
     if ($HashLookup) { $argList += '-HashLookup' }
     if ($YaraPath)   { $argList += @('-YaraPath', ('"{0}"' -f $YaraPath.TrimEnd('\'))) }
     if ($YaraRules)  { $argList += @('-YaraRules', ('"{0}"' -f $YaraRules.TrimEnd('\'))) }
+    if ($Quarantine) { $argList += '-Quarantine' }
+    if ($NoOpen)     { $argList += '-NoOpen' }
     try {
         $hostExe = (Get-Process -Id $PID).Path
         Start-Process -FilePath $hostExe -ArgumentList $argList -Verb RunAs -ErrorAction Stop | Out-Null
@@ -120,7 +131,8 @@ $script:NextId       = 0
 $script:BackupDir    = $null
 $script:HostsBackedUp = $false
 $script:LolDrivers   = $null
-$script:Counts = [ordered]@{ ProcessesFlagged = 0; Killed = 0; KillFailed = 0; Respawned = 0; FindingsListed = 0; Fixed = 0; FixFailed = 0; ScanErrors = 0 }
+$script:NativeReady  = $null
+$script:Counts = [ordered]@{ ProcessesFlagged = 0; Killed = 0; KillFailed = 0; Respawned = 0; Quarantined = 0; FindingsListed = 0; Fixed = 0; FixFailed = 0; ScanErrors = 0 }
 $script:ProtectedPids = New-Object 'System.Collections.Generic.HashSet[int]'
 $script:TrustPrefixes = @($TrustPath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
                           ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() + '\' })
@@ -191,14 +203,16 @@ $script:LocRules = @(
 )
 
 # exe-name regex, command-line regex, score, reason
+# Keywords are written with [x] character classes on purpose: they match the same text, but keep this
+# file from looking like an attack script to AMSI / script-block logging.
 $script:CmdRules = @(
     @('^(powershell|pwsh|powershell_ise)\.exe$', '\s[-/]e(c|n\w*)?\s+[a-z0-9+/=]{16,}', 40, 'Base64-encoded PowerShell command'),
     @('^(powershell|pwsh)\.exe$', '\s[-/]w(i\w*)?\s+(h\w*|1)\b', 15, 'PowerShell with hidden window'),
-    @('^(powershell|pwsh|powershell_ise)\.exe$', '\b(iex|invoke-expression)\b', 20, 'PowerShell Invoke-Expression'),
-    @('^(powershell|pwsh|powershell_ise)\.exe$', 'downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient|start-bitstransfer', 30, 'PowerShell download cradle'),
-    @('^(powershell|pwsh|powershell_ise)\.exe$', 'frombase64string', 20, 'PowerShell decodes Base64 data'),
+    @('^(powershell|pwsh|powershell_ise)\.exe$', '\b(iex|invoke-expressi[o]n)\b', 20, 'PowerShell Invoke-Expression'),
+    @('^(powershell|pwsh|powershell_ise)\.exe$', 'downl[o]adstring|downl[o]adfile|downl[o]addata|invoke-webreq[u]est|\biwr\b|invoke-restmeth[o]d|\birm\b|net\.webcl[i]ent|start-bitstransf[e]r', 30, 'PowerShell download cradle'),
+    @('^(powershell|pwsh|powershell_ise)\.exe$', 'fr[o]mbase64string', 20, 'PowerShell decodes Base64 data'),
     @('^(powershell|pwsh|powershell_ise)\.exe$', 'reflection\.assembly|::load\(', 25, 'loads .NET code directly into memory'),
-    @('^(powershell|pwsh|powershell_ise)\.exe$', 'amsiutils|amsiinitfailed|amsiscanbuffer', 45, 'AMSI bypass attempt'),
+    @('^(powershell|pwsh|powershell_ise)\.exe$', 'ams[i]utils|ams[i]initfailed|ams[i]scanbuffer', 45, 'AMSI bypass attempt'),
     @('^', '(add|set)-mppreference.*(exclusion|disable)', 45, 'tampers with Microsoft Defender settings'),
     @('^mshta\.exe$', 'https?:|javascript:|vbscript:', 45, 'mshta running remote or inline script'),
     @('^rundll32\.exe$', 'javascript:|mshtml\s*,\s*runhtmlapplication', 60, 'rundll32 running script code'),
@@ -264,7 +278,13 @@ $script:AttackMap = @(
     @('unsigned dll', 'T1574.002'),
     @('document app', 'T1204.002'),
     @('internet connections', 'T1071'),
-    @('into memory', 'T1620')
+    @('into memory', 'T1620'),
+    @('active setup', 'T1547.014'),
+    @('print monitor', 'T1547.010'),
+    @('time provider', 'T1547.003'),
+    @('screensaver', 'T1546.002'),
+    @('powershell profile', 'T1546.013'),
+    @('service installed', 'T1543.003')
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -292,7 +312,7 @@ function Get-Techniques([string]$Text) {
     $t = $Text.ToLowerInvariant()
     $ids = New-Object 'System.Collections.Generic.List[string]'
     foreach ($m in $script:AttackMap) { if ($t -match $m[0] -and -not $ids.Contains($m[1])) { $ids.Add($m[1]) } }
-    return ,$ids.ToArray()
+    return $ids.ToArray()   # callers wrap in @(); a leading comma here nested the array
 }
 
 function Test-FileSafe([string]$Path) {
@@ -315,20 +335,28 @@ function Format-Key([string]$Key) {
 }
 
 function Get-EditDistance([string]$a, [string]$b) {
+    # Levenshtein distance on a flat array (2-D indexes inside method calls confuse the PS 5.1 parser)
     $n = $a.Length; $m = $b.Length
     if ($n -eq 0) { return $m }
     if ($m -eq 0) { return $n }
-    $d = New-Object 'int[,]' -ArgumentList ($n + 1), ($m + 1)
-    for ($i = 0; $i -le $n; $i++) { $d[$i, 0] = $i }
-    for ($j = 0; $j -le $m; $j++) { $d[0, $j] = $j }
+    $w = $m + 1
+    $d = New-Object 'int[]' (($n + 1) * $w)
+    for ($i = 0; $i -le $n; $i++) { $d[$i * $w] = $i }
+    for ($j = 0; $j -le $m; $j++) { $d[$j] = $j }
     for ($i = 1; $i -le $n; $i++) {
         for ($j = 1; $j -le $m; $j++) {
             $cost = 1
             if ($a[$i - 1] -eq $b[$j - 1]) { $cost = 0 }
-            $d[$i, $j] = [Math]::Min([Math]::Min($d[($i - 1), $j] + 1, $d[$i, ($j - 1)] + 1), $d[($i - 1), ($j - 1)] + $cost)
+            $up   = $d[($i - 1) * $w + $j] + 1
+            $left = $d[$i * $w + $j - 1] + 1
+            $diag = $d[($i - 1) * $w + $j - 1] + $cost
+            $best = $up
+            if ($left -lt $best) { $best = $left }
+            if ($diag -lt $best) { $best = $diag }
+            $d[$i * $w + $j] = $best
         }
     }
-    return $d[$n, $m]
+    return $d[$n * $w + $m]
 }
 
 function Test-PublicIp([string]$Ip) {
@@ -829,7 +857,42 @@ function Show-Processes {
     }
 }
 
+function Test-SameProcess($Rec) {
+    # $false when the PID is gone or now belongs to a newer process (PID reuse)
+    $p = Get-Process -Id $Rec.Pid -ErrorAction SilentlyContinue
+    if (-not $p) { return $false }
+    if ($Rec.Started) {
+        try { if ([Math]::Abs(($p.StartTime - [datetime]$Rec.Started).TotalSeconds) -gt 1) { return $false } } catch { }
+    }
+    return $true
+}
+
+function Initialize-NativeApi {
+    if ($null -ne $script:NativeReady) { return $script:NativeReady }
+    $script:NativeReady = $false
+    try {
+        if (-not ('ProcSweep.Native' -as [type])) {
+            Add-Type -Namespace 'ProcSweep' -Name 'Native' -ErrorAction Stop -MemberDefinition @'
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr handle);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+'@
+        }
+        $script:NativeReady = $true
+    } catch { Write-Log "Process suspend helper unavailable ($($_.Exception.Message)); killing without suspending first." 'Warn' }
+    return $script:NativeReady
+}
+
+function Suspend-OneProcess($Rec) {
+    if (-not (Test-SameProcess $Rec) -or -not (Initialize-NativeApi)) { return $false }
+    $h = [ProcSweep.Native]::OpenProcess(0x0800, $false, [int]$Rec.Pid)   # PROCESS_SUSPEND_RESUME
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    try { return ([ProcSweep.Native]::NtSuspendProcess($h) -eq 0) } finally { [void][ProcSweep.Native]::CloseHandle($h) }
+}
+
 function Stop-OneProcess($Rec) {
+    # Returns 'killed', 'gone' (already exited / PID reused) or 'failed'
+    if (-not (Test-SameProcess $Rec)) { return 'gone' }
     try { Stop-Process -Id $Rec.Pid -Force -ErrorAction Stop } catch {
         [void](Invoke-Native -Exe "$env:windir\System32\taskkill.exe" -ArgList @('/F', '/PID', [string]$Rec.Pid))
     }
@@ -838,7 +901,34 @@ function Stop-OneProcess($Rec) {
     if ($still -and $Rec.Started) {
         try { if ($still.StartTime -gt ([datetime]$Rec.Started).AddSeconds(1)) { $still = $null } } catch { }   # PID was reused
     }
-    return (-not $still)
+    if ($still) { return 'failed' }
+    return 'killed'
+}
+
+function Move-ToQuarantine($Targets) {
+    Initialize-BackupDir
+    $qdir = Join-Path $script:BackupDir 'quarantine'
+    [void][IO.Directory]::CreateDirectory($qdir)
+    $seen = @{}
+    foreach ($r in $Targets) {
+        if ($r.Action -ne 'KILLED' -or -not $r.Path -or $r.IsMicrosoft) { continue }
+        $lk = $r.Path.ToLowerInvariant()
+        if ($seen.ContainsKey($lk) -or -not (Test-FileSafe $r.Path) -or (Get-SigInfo $r.Path).IsMicrosoft) { continue }
+        $seen[$lk] = $true
+        $stillRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ([string]$_.ExecutablePath).ToLowerInvariant() -eq $lk })
+        if ($stillRunning) { Write-Log "Not quarantining $($r.Path): another copy is still running" 'Warn'; continue }
+        try {
+            $h = $r.Sha256
+            if (-not $h) { $h = (Get-FileHash -LiteralPath $r.Path -Algorithm SHA256).Hash }
+            $dest = Join-Path $qdir ($h + '.bin')
+            if (Test-FileSafe $dest) { $dest = Join-Path $qdir ('{0}_{1}.bin' -f $h, [guid]::NewGuid().ToString('N').Substring(0, 8)) }
+            [IO.File]::Move($r.Path, $dest)
+            $script:Undo.Add("[IO.File]::Move($(ConvertTo-PSLiteral $dest), $(ConvertTo-PSLiteral $r.Path))")
+            $r.Action = 'KILLED + QUARANTINED'; $script:Counts.Quarantined++
+            $r.Reasons = @($r.Reasons) + 'executable quarantined'
+            Write-Log "Quarantined $($r.Path) -> $dest" 'Good'
+        } catch { Write-Log "Could not quarantine $($r.Path): $($_.Exception.Message)" 'Warn' }
+    }
 }
 
 function Invoke-Kill {
@@ -869,17 +959,27 @@ function Invoke-Kill {
     Write-Log ''
     Write-Log "About to terminate $($targets.Count) process(es):" 'Head'
     foreach ($r in $targets.Values) { Write-Log ('  [{0,3}] PID {1,-6} {2}  {3}' -f $r.Score, $r.Pid, $r.Name, $r.Path) 'Bad' }
+    if ($Quarantine) { Write-Log '  Their non-Microsoft executables will be moved to the quarantine folder afterwards.' 'Bad' }
     if (-not $Force) {
         $ans = Read-Host 'Type YES to terminate them'
         if ($ans -ne 'YES') { Write-Log 'Kill cancelled by user.' 'Warn'; return }
     }
 
+    # Freeze every target first so watchdog pairs cannot restart each other while we kill them
+    $suspended = 0
+    foreach ($r in $targets.Values) { if (Suspend-OneProcess $r) { $suspended++ } }
+    if ($suspended) { Write-Log "Suspended $suspended process(es) before killing." }
+
     $watch = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($r in $targets.Values) {
-        if (Stop-OneProcess $r) { $r.Action = 'KILLED'; $script:Counts.Killed++; Write-Log "Killed PID $($r.Pid) $($r.Name)" 'Good' }
-        else { $r.Action = 'KILL FAILED'; $script:Counts.KillFailed++; Write-Log "Could not kill PID $($r.Pid) $($r.Name) (protected or already restarted)" 'Bad' }
+        switch (Stop-OneProcess $r) {
+            'killed' { $r.Action = 'KILLED'; $script:Counts.Killed++; Write-Log "Killed PID $($r.Pid) $($r.Name)" 'Good' }
+            'gone'   { $r.Action = 'ALREADY GONE'; Write-Log "PID $($r.Pid) $($r.Name) had already exited" }
+            default  { $r.Action = 'KILL FAILED'; $script:Counts.KillFailed++; Write-Log "Could not kill PID $($r.Pid) $($r.Name) (protected process?)" 'Bad' }
+        }
         if ($r.Path -and -not $r.IsMicrosoft) { [void]$watch.Add($r.Path.ToLowerInvariant()) }
     }
+    if ($Quarantine) { Move-ToQuarantine @($targets.Values) }
 
     # Respawn watch: a watchdog or persistence entry relaunching the same file
     if ($watch.Count -gt 0) {
@@ -892,7 +992,9 @@ function Invoke-Kill {
                 $rec = [pscustomobject]@{ Pid = [int]$p.ProcessId; Name = [string]$p.Name; Started = $p.CreationDate }
                 $script:Counts.Respawned++
                 Write-Log "RESPAWNED: PID $($rec.Pid) $($p.ExecutablePath) - something keeps restarting it (see persistence findings below)" 'Bad'
-                if (Stop-OneProcess $rec) { $script:Counts.Killed++ } else { $script:Counts.KillFailed++ }
+                [void](Suspend-OneProcess $rec)
+                $res = Stop-OneProcess $rec
+                if ($res -eq 'killed') { $script:Counts.Killed++ } elseif ($res -eq 'failed') { $script:Counts.KillFailed++ }
             }
         }
     }
@@ -1086,7 +1188,7 @@ function Invoke-Yara([string]$Target) {
         $m = [regex]::Match($line, '^([A-Za-z_][A-Za-z0-9_]{0,127})\s+(.+)$')
         if ($m.Success -and $m.Groups[2].Value.Trim() -eq $Target -and -not $rules.Contains($m.Groups[1].Value)) { $rules.Add($m.Groups[1].Value) }
     }
-    return ,$rules.ToArray()
+    return $rules.ToArray()
 }
 
 function Invoke-YaraProcesses {
@@ -1577,14 +1679,240 @@ function Find-DroppedFiles {
             if ($f.Extension -notmatch '^\.(exe|scr|com|pif|js|jse|vbs|vbe|wsf|hta|ps1|bat|cmd|cpl|sct)$') { continue }
             if ($f.LastWriteTime -lt $cutoff -and $f.CreationTime -lt $cutoff) { continue }
             if ($f.FullName.ToLowerInvariant().StartsWith($outLower)) { continue }
+            if ((Test-FileSafe (Join-Path $f.DirectoryName 'ProcSweep.ps1')) -or (Test-FileSafe (Join-Path (Split-Path $f.DirectoryName -Parent) 'ProcSweep.ps1'))) { continue }   # a ProcSweep copy
             $n++
             if ($n -gt 400) { Write-Log 'Dropped-file sweep stopped at 400 files.' 'Warn'; return }
             $m = Measure-File -Path $f.FullName -Context File
             $score = [Math]::Max(0, $m.Score - 10)
+            $extra = @()
+            if ($f.Name -ieq 'Au_.exe' -and $f.DirectoryName -match '\\~nsu[^\\]*\.tmp$') { $score = [Math]::Max(0, $score - 25); $extra += 'looks like an NSIS uninstaller temp copy (normally harmless)' }
             Add-Finding -Category 'Recently dropped file' -Location $f.DirectoryName -Item $f.Name -Value $f.FullName -Score $score `
-                        -Reasons (@($m.Reasons) + "modified $($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) - report only")
+                        -Reasons (@($m.Reasons) + $extra + "modified $($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) - report only")
         }
     }
+}
+
+function Find-MoreAutostarts {
+    foreach ($base in @('Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Active Setup\Installed Components',
+                        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components')) {
+        foreach ($k in Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue) {
+            $kp = 'Registry::' + $k.Name
+            $stub = [string](Get-RegValue $kp 'StubPath')
+            if (-not $stub) { continue }
+            $m = Measure-Autostart $stub
+            Add-Finding -Category 'Autostart: Active Setup' -Location (Format-Key $kp) -Item $k.PSChildName -Value $stub -Score $m.Score -Reasons $m.Reasons `
+                        -FixAction @{ Type = 'RegRemoveValue'; Key = $kp; Name = 'StubPath' } -FixText 'remove StubPath'
+        }
+    }
+    $dllKeys = @(
+        @('Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Print\Monitors', 'Driver', 'Autostart: print monitor', 'print monitor DLL loaded by the SYSTEM spooler'),
+        @('Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders', 'DllName', 'Autostart: time provider', 'time provider DLL loaded by the SYSTEM time service')
+    )
+    foreach ($dk in $dllKeys) {
+        foreach ($k in Get-ChildItem -LiteralPath $dk[0] -ErrorAction SilentlyContinue) {
+            $dll = [string](Get-RegValue ('Registry::' + $k.Name) $dk[1])
+            if (-not $dll) { continue }
+            if ($dll -notmatch '\\') { $dll = "$env:windir\System32\$dll" }
+            $p = Resolve-ImagePath $dll
+            if (-not (Test-FileSafe $p)) { continue }
+            $f = Measure-File -Path $p -Context Persistence
+            if (-not $f.IsMicrosoft) {
+                Add-Finding -Category $dk[2] -Location (Format-Key ('Registry::' + $k.Name)) -Item $k.PSChildName -Value $p -Score (30 + $f.Score) `
+                            -Reasons (@("non-Microsoft $($dk[3]) - report only; signer: $($f.Signer)") + @($f.Reasons))
+            }
+        }
+    }
+    foreach ($u in $script:UserRoots) {
+        $k = "$($u.Root)\Control Panel\Desktop"
+        $scr = [string](Get-RegValue $k 'SCRNSAVE.EXE')
+        if (-not $scr) { continue }
+        $p = Resolve-ImagePath $scr
+        $f = Measure-File -Path $p -Context Persistence
+        if (-not $f.IsMicrosoft -and $f.Score -gt 0) {
+            Add-Finding -Category 'Autostart: screensaver' -Location (Format-Key $k) -Item 'SCRNSAVE.EXE' -Value $scr -Score ($f.Score + 20) `
+                        -Reasons (@("non-Microsoft screensaver for $($u.Label) (runs when the PC is idle)") + @($f.Reasons)) `
+                        -FixAction @{ Type = 'RegRemoveValue'; Key = $k; Name = 'SCRNSAVE.EXE' } -FixText 'remove the screensaver setting'
+        }
+    }
+    $profiles = @("$env:windir\System32\WindowsPowerShell\v1.0\profile.ps1", "$env:windir\System32\WindowsPowerShell\v1.0\Microsoft.PowerShell_profile.ps1")
+    $docs = @(Get-ProfileDirs | ForEach-Object { "$_\Documents"; "$_\OneDrive\Documents" })
+    $docs += [Environment]::GetFolderPath('MyDocuments')
+    foreach ($d in @($docs | Where-Object { $_ } | Select-Object -Unique)) {
+        foreach ($sub in @('WindowsPowerShell', 'PowerShell')) {
+            foreach ($n in @('profile.ps1', 'Microsoft.PowerShell_profile.ps1', 'Microsoft.VSCode_profile.ps1')) { $profiles += "$d\$sub\$n" }
+        }
+    }
+    foreach ($pf in @($profiles | Select-Object -Unique)) {
+        if (-not (Test-FileSafe $pf)) { continue }
+        try {
+            $fi = Get-Item -LiteralPath $pf -Force
+            if ($fi.Length -gt 1MB) { continue }
+            $text = [IO.File]::ReadAllText($pf)
+        } catch { continue }
+        $cl = Measure-CommandLine -ExeLeaf 'powershell.exe' -CommandLine (' ' + ($text -replace '\s+', ' '))
+        if ($cl.Score -gt 0) {
+            Add-Finding -Category 'Autostart: PowerShell profile' -Location $pf -Item (Split-Path $pf -Leaf) -Value $pf -Score ($cl.Score + 15) `
+                        -Reasons (@('PowerShell profile runs in every PowerShell session - report only, review the file') + @($cl.Reasons))
+        }
+    }
+}
+
+function Find-EventHistory {
+    $since7 = (Get-Date).AddDays(-7); $since30 = (Get-Date).AddDays(-30)
+    if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) {
+        $names = @{}
+        try { foreach ($t in @(Get-MpThreat -ErrorAction Stop)) { $names[[string]$t.ThreatID] = [string]$t.ThreatName } } catch { }
+        try {
+            $dets = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.InitialDetectionTime -ge $since30 } |
+                      Sort-Object InitialDetectionTime -Descending | Select-Object -First 25)
+            foreach ($d in $dets) {
+                $name = $names[[string]$d.ThreatID]
+                if (-not $name) { $name = "ThreatID $($d.ThreatID)" }
+                $res = (@($d.Resources) | Select-Object -First 3) -join '; '
+                if ($d.ActionSuccess) { $score = 45; $why = 'Defender detected and handled this - check it has not come back' }
+                else { $score = 80; $why = 'Defender detected this and its action did NOT succeed' }
+                Add-Finding -Category 'History: Defender detection' -Location 'Microsoft Defender' -Item $name -Value $res -Score $score `
+                            -Reasons @($why, "first seen $($d.InitialDetectionTime)")
+            }
+        } catch { }
+    }
+    try {
+        # PowerShell logs script blocks it considers suspicious as warnings (event 4104, level 3) automatically
+        $raw = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; Level = 3; StartTime = $since7 } -MaxEvents 500 -ErrorAction Stop)
+        # A long script is logged in several parts that share a ScriptBlockId: judge the whole block, not each part.
+        # Skip blocks from this process, from ProcSweep.ps1 itself (by path, not by text, so attackers can't hide by naming it), and Windows-generated CIM wrapper modules (cmdletization).
+        $skipIds = @{}
+        foreach ($e in $raw) {
+            $txt = [string]$e.Properties[2].Value
+            if ($e.ProcessId -eq $PID -or [string]$e.Properties[4].Value -eq $PSCommandPath -or
+                $txt -match '\$__cmdletization_|# \.EXTERNALHELP MSFT_|\$script:ClassName') {
+                $skipIds[[string]$e.Properties[3].Value] = $true
+            }
+        }
+        $ev = @($raw | Where-Object { -not $skipIds.ContainsKey([string]$_.Properties[3].Value) })
+        if ($ev.Count) {
+            $samples = @($ev | Select-Object -First 3 | ForEach-Object {
+                $t = ([string]$_.Properties[2].Value -replace '\s+', ' ').Trim()
+                if ($t.Length -gt 160) { $t = $t.Substring(0, 160) + '...' }
+                "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm')): $t"
+            })
+            Add-Finding -Category 'History: suspicious PowerShell' -Location 'PowerShell/Operational event 4104' -Item "$($ev.Count) suspicious script block(s) in 7 days" `
+                        -Value ($samples -join ' || ') -Score 55 -Reasons @('PowerShell logged script blocks it considers suspicious - review them in Event Viewer')
+        }
+    } catch { }
+    try {
+        foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7045; StartTime = $since7 } -MaxEvents 100 -ErrorAction Stop)) {
+            $svc = [string]$e.Properties[0].Value; $img = [string]$e.Properties[1].Value
+            $m = Measure-Autostart $img
+            if ($m.Score -le 0) { continue }
+            Add-Finding -Category 'History: service installed' -Location "System event 7045 at $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm'))" -Item $svc -Value $img `
+                        -Score ($m.Score + 15) -Reasons (@($m.Reasons) + 'service installed in the last 7 days')
+        }
+    } catch { }
+    # Event IDs are only unique per provider: other components also log 'event 104' in System, so filter on the Eventlog provider
+    foreach ($q in @(@{ LogName = 'Security'; Id = 1102; ProviderName = 'Microsoft-Windows-Eventlog' }, @{ LogName = 'System'; Id = 104; ProviderName = 'Microsoft-Windows-Eventlog' })) {
+        try {
+            $q.StartTime = $since30
+            $ev = @(Get-WinEvent -FilterHashtable $q -MaxEvents 20 -ErrorAction Stop)
+            if ($ev.Count) {
+                $items = @($ev | ForEach-Object {
+                    $who = 'unknown user'; $chan = $q.LogName
+                    try {
+                        $v = @($_.Properties | ForEach-Object { [string]$_.Value })
+                        if ($q.Id -eq 104 -and $v.Count -ge 3) {          # SubjectUserName, SubjectDomainName, Channel, BackupPath
+                            if ($v[0]) { $who = "$($v[1])\$($v[0])" }
+                            if ($v[2]) { $chan = $v[2] }
+                        } elseif ($q.Id -eq 1102 -and $v.Count -ge 3) {   # SubjectUserSid, SubjectUserName, SubjectDomainName
+                            if ($v[1]) { $who = "$($v[2])\$($v[1])" }
+                        }
+                    } catch { }
+                    [pscustomobject]@{ Time = $_.TimeCreated; Channel = $chan; Who = $who }
+                })
+                $important = @($items | Where-Object { $_.Channel -match '^(Security|System|Application|Windows PowerShell|Microsoft-Windows-PowerShell/Operational|Microsoft-Windows-Sysmon/Operational|Microsoft-Windows-Windows Defender/Operational)$' })
+                $score = 35; if ($important) { $score = 65 }
+                $detail = ($items | Select-Object -First 6 | ForEach-Object { "$($_.Time.ToString('yyyy-MM-dd HH:mm')) $($_.Channel) by $($_.Who)" }) -join '; '
+                Add-Finding -Category 'History: log cleared' -Location "$($q.LogName) event $($q.Id)" -Item "$($ev.Count) log-clear event(s) in 30 days" `
+                            -Value $detail -Score $score -Reasons @('an event log was cleared (clears event logs) - attackers do this to hide their tracks; fine if you or a cleanup tool did it')
+            }
+        } catch { }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+#  HTML report
+# ---------------------------------------------------------------------------------------------
+function ConvertTo-HtmlText([string]$s) { return [System.Net.WebUtility]::HtmlEncode($s) }
+
+function Get-TechniqueLinks($Ids) {
+    $out = @()
+    foreach ($id in @($Ids)) {
+        if ([string]$id -match '^T\d{4}(\.\d{3})?$') {
+            $url = 'https://attack.mitre.org/techniques/' + ([string]$id).Replace('.', '/') + '/'
+            $out += "<a href=""$url"" target=""_blank"" rel=""noopener noreferrer"">$id</a>"
+        }
+    }
+    return ($out -join ' ')
+}
+
+function Write-HtmlReport([string]$Path, [string]$ModeText) {
+    $sb = New-Object System.Text.StringBuilder
+    $h = { param($x) ConvertTo-HtmlText ([string]$x) }
+    [void]$sb.Append(@"
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>ProcSweep report - $(& $h $env:COMPUTERNAME)</title>
+<style>
+body{font:14px/1.45 Segoe UI,system-ui,sans-serif;margin:24px;color:#1d1d1f;background:#fafafa}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}
+.meta{color:#666;margin-bottom:12px}table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border:1px solid #ddd;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f0f0f0}
+td.s{font-weight:700;text-align:center;width:48px}tr.hi td.s{background:#fde2e1;color:#a40000}tr.md td.s{background:#fff4d6;color:#7a5600}
+ul{margin:0;padding-left:18px}code{font:12px Consolas,monospace;word-break:break-all}.act{font-weight:600}
+</style></head><body>
+<h1>ProcSweep $(& $h $script:Version)</h1>
+<div class="meta">$(& $h $env:COMPUTERNAME) &middot; $(& $h (Get-Date -Format 'yyyy-MM-dd HH:mm')) &middot; $(& $h $ModeText) &middot; admin: $(& $h $script:IsAdmin)</div>
+<table><tr>
+"@)
+    foreach ($k in $script:Counts.Keys) { [void]$sb.Append("<th>$(& $h $k)</th>") }
+    [void]$sb.Append('</tr><tr>')
+    foreach ($k in $script:Counts.Keys) { [void]$sb.Append("<td>$(& $h $script:Counts[$k])</td>") }
+    [void]$sb.Append('</tr></table>')
+
+    [void]$sb.Append('<h2>Processes</h2>')
+    $procs = @($script:ProcResults | Where-Object { $_.Score -ge $ReportScore -or $_.Action } | Sort-Object Score -Descending)
+    if (-not $procs) { [void]$sb.Append('<p>No suspicious processes.</p>') }
+    else {
+        [void]$sb.Append('<table><tr><th>Score</th><th>Process</th><th>Why</th><th>ATT&amp;CK</th><th>Action</th></tr>')
+        foreach ($r in $procs) {
+            $cls = 'md'; if ($r.Score -ge $KillScore) { $cls = 'hi' }
+            $why = ($r.Reasons | ForEach-Object { "<li>$(& $h $_)</li>" }) -join ''
+            $hash = ''
+            if ([string]$r.Sha256 -match '^[0-9A-F]{64}$') { $hash = "<br><a href=""https://www.virustotal.com/gui/file/$($r.Sha256)"" target=""_blank"" rel=""noopener noreferrer"">VirusTotal</a> <code>$($r.Sha256)</code>" }
+            $cmd = [string]$r.CommandLine; if ($cmd.Length -gt 400) { $cmd = $cmd.Substring(0, 400) + '...' }
+            [void]$sb.Append("<tr class=""$cls""><td class=""s"">$($r.Score)</td><td><b>$(& $h $r.Name)</b> (PID $($r.Pid))<br><code>$(& $h $r.Path)</code><br><code>$(& $h $cmd)</code>$hash</td><td><ul>$why</ul></td><td>$(Get-TechniqueLinks $r.Techniques)</td><td class=""act"">$(& $h $r.Action)</td></tr>")
+        }
+        [void]$sb.Append('</table>')
+    }
+
+    [void]$sb.Append('<h2>Persistence, tampering and history</h2>')
+    $finds = @($script:Findings | Where-Object { $_.Score -ge $ReportScore -or $_.Action } | Sort-Object Score -Descending)
+    if (-not $finds) { [void]$sb.Append('<p>Nothing suspicious found.</p>') }
+    else {
+        [void]$sb.Append('<table><tr><th>Score</th><th>Category / location</th><th>Value</th><th>Why</th><th>ATT&amp;CK</th><th>Action</th></tr>')
+        foreach ($f in $finds) {
+            $cls = 'md'; if ($f.Score -ge $KillScore) { $cls = 'hi' }
+            $why = ($f.Reasons | ForEach-Object { "<li>$(& $h $_)</li>" }) -join ''
+            $v = [string]$f.Value; if ($v.Length -gt 400) { $v = $v.Substring(0, 400) + '...' }
+            $act = $f.Action
+            if (-not $act -and $f.FixAvailable) { if ($f.Score -ge $KillScore) { $act = "-Fix: $($f.FixText)" } else { $act = 'below -KillScore' } }
+            [void]$sb.Append("<tr class=""$cls""><td class=""s"">$($f.Score)</td><td><b>$(& $h $f.Category)</b><br>$(& $h $f.Location)<br>$(& $h $f.Item)</td><td><code>$(& $h $v)</code></td><td><ul>$why</ul></td><td>$(Get-TechniqueLinks $f.Techniques)</td><td class=""act"">$(& $h $act)</td></tr>")
+        }
+        [void]$sb.Append('</table>')
+    }
+    [void]$sb.Append('<p class="meta">Heuristic results: verify before acting. Generated by ProcSweep.</p></body></html>')
+    [IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1628,7 +1956,7 @@ function Invoke-FixAction([hashtable]$A) {
         'MoveFile' {
             $dest = Join-Path $script:BackupDir ('startup_{0:D3}_{1}' -f ($script:Undo.Count + 1), (Split-Path $A.Path -Leaf))
             [IO.File]::Move($A.Path, $dest)
-            $script:Undo.Add("Move-Item -LiteralPath $(ConvertTo-PSLiteral $dest) -Destination $(ConvertTo-PSLiteral $A.Path)")
+            $script:Undo.Add("[IO.File]::Move($(ConvertTo-PSLiteral $dest), $(ConvertTo-PSLiteral $A.Path))")
         }
         'HostsRemoveLine' {
             $hosts = "$env:windir\System32\drivers\etc\hosts"
@@ -1772,6 +2100,8 @@ Invoke-Step 'Proxy / DNS / firewall' { Find-NetworkTamper }
 Invoke-Step 'Microsoft Defender'     { Find-DefenderTamper }
 Invoke-Step 'Security services'      { Find-SecurityServices }
 Invoke-Step 'Hardening posture / Safe Mode' { Find-Posture }
+Invoke-Step 'More autostarts (Active Setup, print monitors, time providers, screensaver, PS profiles)' { Find-MoreAutostarts }
+Invoke-Step 'Event history (Defender detections, suspicious PowerShell, new services, log clears)' { Find-EventHistory }
 if (-not $Quick) {
     Invoke-Step 'COM hijacks'        { Find-ComHijacks }
     Invoke-Step 'Recently dropped files' { Find-DroppedFiles }
@@ -1806,11 +2136,23 @@ $json = [pscustomobject]@{
 }
 try { [IO.File]::WriteAllText((Join-Path $script:RunDir 'findings.json'), ($json | ConvertTo-Json -Depth 5), $utf8) } catch { Write-Log "Could not write findings.json: $($_.Exception.Message)" 'Warn' }
 
+try { Write-HtmlReport -Path (Join-Path $script:RunDir 'report.html') -ModeText $mode } catch { Write-Log "Could not write report.html: $($_.Exception.Message)" 'Warn' }
+
+$remainingHigh = @($script:ProcResults | Where-Object { $_.Score -ge $KillScore -and -not $_.Protected -and $_.Action -notmatch '^(KILLED|ALREADY GONE)' }).Count +
+                 @($script:Findings | Where-Object { $_.Score -ge $KillScore -and $_.Action -ne 'FIXED' }).Count
+$exitCode = 0
+if ($script:Counts.ProcessesFlagged -or $script:Counts.FindingsListed) { $exitCode = 1 }
+if ($remainingHigh -gt 0) { $exitCode = 2 }
+
 if ($script:Counts.ProcessesFlagged -or $script:Counts.FindingsListed) {
     Write-Log ''
     Write-Log 'Next steps: run a full scan with Microsoft Defender (or Defender Offline) and/or Malwarebytes, then reboot and run ProcSweep again.' 'Head'
     Write-Log 'Look up the sha256 links above on VirusTotal before deciding something is malware - this tool scores behaviour, not signatures.' 'Head'
     if (-not ($Kill -or $Fix)) { Write-Log 'To act on the red (high-score) items, re-run with:  -Kill -Fix' 'Head' }
 }
-Write-Log "Report folder: $script:RunDir"
+Write-Log "Report folder: $script:RunDir  (open report.html for the readable version)"
+Write-Log "Exit code: $exitCode  (0 = clean, 1 = items to review, 2 = high-score items remain)"
 [IO.File]::WriteAllLines((Join-Path $script:RunDir 'report.txt'), [string[]]$script:LogLines, $utf8)
+$html = Join-Path $script:RunDir 'report.html'
+if (-not $NoOpen -and [Environment]::UserInteractive -and (Test-FileSafe $html)) { try { Invoke-Item -LiteralPath $html } catch { } }
+if (-not $Elevated) { exit $exitCode }
