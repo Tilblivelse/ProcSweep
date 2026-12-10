@@ -81,7 +81,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:DotSourced = $MyInvocation.InvocationName -eq '.'   # tests dot-source the script to load functions only
-$script:Version = '0.3.4-alpha'
+$script:Version = '0.3.5-alpha'
 
 # ---------------------------------------------------------------------------------------------
 #  Elevation
@@ -905,15 +905,26 @@ function Stop-OneProcess($Rec) {
     return 'killed'
 }
 
+function Test-SystemLocation([string]$Path) {
+    # True for Windows / Program Files locations. A Microsoft-signed file OUTSIDE these (e.g. a renamed copy
+    # of ping.exe in Temp posing as svchost.exe) is attacker staging and may be quarantined.
+    if (-not $Path) { return $false }
+    $p = $Path.ToLowerInvariant()
+    foreach ($root in @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}, "$env:ProgramData\Microsoft\Windows Defender")) {
+        if ($root -and $p.StartsWith($root.ToLowerInvariant().TrimEnd('\') + '\')) { return $true }
+    }
+    return $false
+}
+
 function Move-ToQuarantine($Targets) {
     Initialize-BackupDir
     $qdir = Join-Path $script:BackupDir 'quarantine'
     [void][IO.Directory]::CreateDirectory($qdir)
     $seen = @{}
     foreach ($r in $Targets) {
-        if ($r.Action -ne 'KILLED' -or -not $r.Path -or $r.IsMicrosoft) { continue }
+        if ($r.Action -ne 'KILLED' -or -not $r.Path -or ($r.IsMicrosoft -and (Test-SystemLocation $r.Path))) { continue }
         $lk = $r.Path.ToLowerInvariant()
-        if ($seen.ContainsKey($lk) -or -not (Test-FileSafe $r.Path) -or (Get-SigInfo $r.Path).IsMicrosoft) { continue }
+        if ($seen.ContainsKey($lk) -or -not (Test-FileSafe $r.Path) -or (Test-SystemLocation $r.Path)) { continue }
         $seen[$lk] = $true
         $stillRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ([string]$_.ExecutablePath).ToLowerInvariant() -eq $lk })
         if ($stillRunning) { Write-Log "Not quarantining $($r.Path): another copy is still running" 'Warn'; continue }
@@ -977,7 +988,7 @@ function Invoke-Kill {
             'gone'   { $r.Action = 'ALREADY GONE'; Write-Log "PID $($r.Pid) $($r.Name) had already exited" }
             default  { $r.Action = 'KILL FAILED'; $script:Counts.KillFailed++; Write-Log "Could not kill PID $($r.Pid) $($r.Name) (protected process?)" 'Bad' }
         }
-        if ($r.Path -and -not $r.IsMicrosoft) { [void]$watch.Add($r.Path.ToLowerInvariant()) }
+        if ($r.Path -and -not (Test-SystemLocation $r.Path)) { [void]$watch.Add($r.Path.ToLowerInvariant()) }
     }
     if ($Quarantine) { Move-ToQuarantine @($targets.Values) }
 

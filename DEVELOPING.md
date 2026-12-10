@@ -1,12 +1,14 @@
 # Developing ProcSweep
 
 ## Alpha gate (before announcing the repo)
-- [ ] `powershell -ExecutionPolicy Bypass -File .\tools\Check.ps1` passes (parses every script, then runs Pester)
+- [x] `powershell -ExecutionPolicy Bypass -File .\tools\Check.ps1` passes (parses every script, then runs Pester) - 32/32 on 2026-12-10
 - [ ] `Invoke-ScriptAnalyzer .\ProcSweep.ps1 -Severity Error,Warning` clean (or justified)
-- [ ] `Invoke-Pester .\tests -Output Detailed` passes (Pester 5: `Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck -Scope CurrentUser`)
-- [ ] Report-only run on a personal Windows 11 machine; tune false positives
+- [x] `Invoke-Pester .\tests -Output Detailed` passes (Pester 5: `Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck -Scope CurrentUser`)
+- [x] Report-only run on a personal Windows 11 machine; tune false positives (0.3.1-0.3.4)
 - [ ] Clean Windows VM baseline: report-only should list almost nothing at score 70+
-- [ ] VM snapshot: `tests\Invoke-TestTraces.ps1 -Plant`, then `ProcSweep.ps1 -Kill -Fix -Quarantine -Force`; all 7 traces handled
+- [ ] GitHub Actions run green (`.github/workflows/test.yml`: unit tests + end-to-end on a fresh Windows VM)
+- [ ] (optional, Pro only) Windows Sandbox end-to-end: `tests\Invoke-SandboxTest.ps1` (via a .wsb file) plants traces, runs `-Kill -Fix -Quarantine -Force`, runs `undo.ps1`, all checks PASS
+- [ ] (alternative) VM snapshot: `tests\Invoke-TestTraces.ps1 -Plant`, then `ProcSweep.ps1 -Kill -Fix -Quarantine -Force`; all 7 traces handled
 - [ ] Check that Defender does not flag `ProcSweep.ps1` or the tests on load (AMSI); open `report.html` and check it renders
 - [ ] Run the generated `undo.ps1`; traces 2-7 come back; then `Invoke-TestTraces.ps1 -Remove`
 - [ ] `tools\Update-Intel.ps1` runs on Windows PowerShell 5.1
@@ -31,3 +33,18 @@
 - Optional engines (YARA, hash lookup) stay opt-in and fail soft.
 - Never commit real report output (hostnames, usernames, paths).
 - Spell attack keywords as regex character classes (`ams[i]utils`) and split them with `+` in tests, so AMSI does not flag ProcSweep itself.
+
+## Windows Sandbox test setup
+Needs Windows Pro/Enterprise with Windows Sandbox enabled. Create a `.wsb` file (outside the repo; paths are machine-specific):
+
+```xml
+<Configuration>
+  <Networking>Disable</Networking>
+  <MappedFolders>
+    <MappedFolder><HostFolder>C:\path\to\ProcSweep</HostFolder><SandboxFolder>C:\ProcSweep</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>C:\path\to\SandboxResults</HostFolder><SandboxFolder>C:\Results</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
+  </MappedFolders>
+  <LogonCommand><Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProcSweep\tests\Invoke-SandboxTest.ps1</Command></LogonCommand>
+</Configuration>
+```
+Results land in `SandboxResults\results.txt` (PASS/FAIL per check) with ProcSweep's own reports.

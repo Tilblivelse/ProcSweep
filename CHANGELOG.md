@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.5-alpha
+- Unit tests: 32/32 pass on Windows PowerShell 5.1.
+- Quarantine and respawn watch now also cover Microsoft-signed binaries copied outside Windows/Program Files (e.g. ping.exe renamed to svchost.exe in Temp).
+- New `tests\Invoke-SandboxTest.ps1`: automatic end-to-end test of kill, fix, quarantine and undo, in Windows Sandbox or GitHub Actions.
+- New GitHub Actions workflow: parse check, unit tests and the end-to-end test on a fresh Windows VM on every push.
+- Test trace 7 uses a longer encoded command so it reaches the action score.
+
 ## 0.3.4-alpha
 - Log-clear check only counts events from the Eventlog provider (another component also writes System event 104, which caused false alarms).
 

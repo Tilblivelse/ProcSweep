@@ -1,0 +1,40 @@
+name: tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # A fresh, throw-away Windows VM per run: safe place to let ProcSweep kill, fix and quarantine for real.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse check and unit tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version.Major -ge 5 })) {
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+            Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\Check.ps1
+          exit $LASTEXITCODE
+
+      - name: End-to-end test (plant traces, kill, fix, quarantine, undo)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-SandboxTest.ps1
+          exit $LASTEXITCODE
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore

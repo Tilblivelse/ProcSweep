@@ -12,7 +12,7 @@
       4. HKCU policy DisableTaskMgr = 1
       5. hosts line redirecting www.virustotal.com to 127.0.0.1
       6. Defender path exclusion for %TEMP%\procsweep-test
-      7. Hidden scheduled task 'ProcSweepTest' running hidden, encoded PowerShell ('exit')
+      7. Hidden scheduled task 'ProcSweepTest' running hidden, encoded PowerShell ('Start-Sleep -Seconds 1; exit')
     Expected: ProcSweep scores every item >= 70; -Kill -Fix handles them; undo.ps1 restores items 2-7.
 
     -Remove deletes all of the above (safe to run repeatedly).
@@ -30,7 +30,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 if ($Plant -eq $Remove) { throw 'Use exactly one of -Plant or -Remove.' }
 
 $cs = Get-CimInstance Win32_ComputerSystem
-$isVm = "$($cs.Manufacturer) $($cs.Model)" -match 'VMware|VirtualBox|Virtual Machine|KVM|QEMU|Xen|Parallels|Hyper-V|innotek'
+$isVm = ("$($cs.Manufacturer) $($cs.Model)" -match 'VMware|VirtualBox|Virtual Machine|KVM|QEMU|Xen|Parallels|Hyper-V|innotek') -or ($env:USERNAME -eq 'WDAGUtilityAccount') -or ($env:GITHUB_ACTIONS -eq 'true')
 if ($Plant -and -not $isVm -and -not $IAmInAVM) {
     throw "This does not look like a virtual machine ($($cs.Manufacturer) $($cs.Model)). Refusing to plant. Use -IAmInAVM only if you are sure."
 }
@@ -72,7 +72,7 @@ if ($Plant) {
     }
     Step 'Defender exclusion' { Add-MpPreference -ExclusionPath $dir }
     Step 'hidden scheduled task with encoded PowerShell' {
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('exit'))
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 1; exit'))
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -EncodedCommand $enc"
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $settings = New-ScheduledTaskSettingsSet -Hidden

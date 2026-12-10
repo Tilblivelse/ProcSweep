@@ -102,7 +102,7 @@ Exit codes: `0` nothing to report, `1` items to review, `2` high-score items rem
 
 ## Development
 
-See [DEVELOPING.md](DEVELOPING.md). Unit tests: `Invoke-Pester .\tests`. Detection tests in a VM: `tests\Invoke-TestTraces.ps1 -Plant` / `-Remove`.
+See [DEVELOPING.md](DEVELOPING.md). Unit tests: `Invoke-Pester .\tests`. End-to-end tests (kill, fix, quarantine, undo) run automatically on a throw-away Windows VM through GitHub Actions on every push; locally they can run in Windows Sandbox or a VM.
 
 ## Credits
 
