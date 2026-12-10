@@ -1,0 +1,97 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+    Plants harmless malware-like traces for testing ProcSweep, and removes them again.
+    FOR A DISPOSABLE VM ONLY. Take a snapshot first.
+
+.DESCRIPTION
+    -Plant creates:
+      1. %TEMP%\procsweep-test\svchost.exe  (a copy of ping.exe, i.e. a masquerading binary) and starts it
+      2. HKCU Run value 'ProcSweepTest' pointing at that file
+      3. IFEO Debugger hijack for 'procsweep-test-target.exe'
+      4. HKCU policy DisableTaskMgr = 1
+      5. hosts line redirecting www.virustotal.com to 127.0.0.1
+      6. Defender path exclusion for %TEMP%\procsweep-test
+      7. Hidden scheduled task 'ProcSweepTest' running hidden, encoded PowerShell ('exit')
+    Expected: ProcSweep scores every item >= 70; -Kill -Fix handles them; undo.ps1 restores items 2-7.
+
+    -Remove deletes all of the above (safe to run repeatedly).
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\tests\Invoke-TestTraces.ps1 -Plant
+    powershell -ExecutionPolicy Bypass -File .\tests\Invoke-TestTraces.ps1 -Remove
+#>
+[CmdletBinding()]
+param([switch]$Plant, [switch]$Remove, [switch]$IAmInAVM)
+$ErrorActionPreference = 'Stop'
+
+$principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an administrator PowerShell.' }
+if ($Plant -eq $Remove) { throw 'Use exactly one of -Plant or -Remove.' }
+
+$cs = Get-CimInstance Win32_ComputerSystem
+$isVm = "$($cs.Manufacturer) $($cs.Model)" -match 'VMware|VirtualBox|Virtual Machine|KVM|QEMU|Xen|Parallels|Hyper-V|innotek'
+if ($Plant -and -not $isVm -and -not $IAmInAVM) {
+    throw "This does not look like a virtual machine ($($cs.Manufacturer) $($cs.Model)). Refusing to plant. Use -IAmInAVM only if you are sure."
+}
+
+$dir    = Join-Path $env:TEMP 'procsweep-test'
+$fake   = Join-Path $dir 'svchost.exe'
+$run    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$ifeo   = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\procsweep-test-target.exe'
+$pol    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
+$hosts  = "$env:windir\System32\drivers\etc\hosts"
+$marker = '# procsweep-test'
+$hostLine = "127.0.0.1 www.virustotal.com $marker"
+$task   = 'ProcSweepTest'
+$done = 0; $failed = 0
+
+function Step([string]$Name, [scriptblock]$Block) {
+    try { & $Block; Write-Host "  ok    $Name" -ForegroundColor Green; $script:done++ }
+    catch { Write-Host "  FAIL  $Name : $($_.Exception.Message)" -ForegroundColor Red; $script:failed++ }
+}
+
+if ($Plant) {
+    Write-Host 'Planting test traces...' -ForegroundColor Cyan
+    Step 'masquerading svchost.exe in Temp (running)' {
+        [void][IO.Directory]::CreateDirectory($dir)
+        Copy-Item -LiteralPath "$env:windir\System32\PING.EXE" -Destination $fake -Force
+        Start-Process -FilePath $fake -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden
+    }
+    Step 'HKCU Run value' { Set-ItemProperty -LiteralPath $run -Name 'ProcSweepTest' -Value ('"{0}" -n 1 127.0.0.1' -f $fake) }
+    Step 'IFEO debugger hijack' {
+        if (-not (Test-Path -LiteralPath $ifeo)) { New-Item -Path $ifeo -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $ifeo -Name 'Debugger' -Value $fake
+    }
+    Step 'DisableTaskMgr policy' {
+        if (-not (Test-Path -LiteralPath $pol)) { New-Item -Path $pol -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $pol -Name 'DisableTaskMgr' -Value 1 -Type DWord
+    }
+    Step 'hosts redirect' {
+        if (-not (Select-String -LiteralPath $hosts -SimpleMatch $marker -Quiet)) { Add-Content -LiteralPath $hosts -Value $hostLine -Encoding ASCII }
+    }
+    Step 'Defender exclusion' { Add-MpPreference -ExclusionPath $dir }
+    Step 'hidden scheduled task with encoded PowerShell' {
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('exit'))
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -EncodedCommand $enc"
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $settings = New-ScheduledTaskSettingsSet -Hidden
+        Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    }
+} else {
+    Write-Host 'Removing test traces...' -ForegroundColor Cyan
+    Step 'stop fake svchost' {
+        Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $fake } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    }
+    Step 'Run value' { Remove-ItemProperty -LiteralPath $run -Name 'ProcSweepTest' -ErrorAction SilentlyContinue }
+    Step 'IFEO key' { if (Test-Path -LiteralPath $ifeo) { Remove-Item -LiteralPath $ifeo -Recurse -Force } }
+    Step 'DisableTaskMgr' { Remove-ItemProperty -LiteralPath $pol -Name 'DisableTaskMgr' -ErrorAction SilentlyContinue }
+    Step 'hosts line' {
+        $kept = @([IO.File]::ReadAllLines($hosts) | Where-Object { $_ -notlike "*$marker*" })
+        [IO.File]::WriteAllLines($hosts, [string[]]$kept, (New-Object System.Text.UTF8Encoding $false))
+    }
+    Step 'Defender exclusion' { Remove-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue }
+    Step 'scheduled task' { Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue }
+    Step 'test folder' { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+}
+Write-Host ("Done: {0} ok, {1} failed" -f $done, $failed) -ForegroundColor Cyan

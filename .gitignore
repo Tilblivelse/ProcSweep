@@ -1,0 +1,6 @@
+# Never commit scan output: it contains hostnames, usernames and paths
+report.txt
+findings.json
+undo.ps1
+backup/
+*.reg
