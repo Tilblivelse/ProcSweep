@@ -31,6 +31,23 @@ function Note([string]$s) { $lines.Add($s); Write-Host $s }
 function Check([string]$Name, [bool]$Ok) {
     if ($Ok) { $script:pass++; Note "  PASS  $Name" } else { $script:fail++; Note "  FAIL  $Name" }
 }
+function Invoke-Child([string[]]$ArgList, [string]$LogName, [int]$TimeoutSec, [switch]$Echo) {
+    # Runs a child PowerShell with a hard time limit; output goes to files, so nothing can hold a pipe open.
+    $outF = Join-Path $res "$LogName.txt"; $errF = Join-Path $res "$LogName.err.txt"
+    $quoted = $ArgList | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } }
+    $started = Get-Date
+    $p = Start-Process -FilePath $ps -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF
+    $null = $p.Handle   # needed so ExitCode is available later (PS 5.1 quirk)
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch { }
+        Note "  TIMEOUT: $LogName did not finish within $TimeoutSec s (see $LogName.txt)"
+        return -1
+    }
+    $p.WaitForExit()
+    Note ("  {0} finished in {1:N0} s, exit code {2}" -f $LogName, ((Get-Date) - $started).TotalSeconds, $p.ExitCode)
+    if ($Echo) { foreach ($f in @($outF, $errF)) { Get-Content -LiteralPath $f -ErrorAction SilentlyContinue | ForEach-Object { Note "    $_" } } }
+    return $p.ExitCode
+}
 function Skip([string]$Name, [string]$Why) { $script:skip++; Note "  SKIP  $Name ($Why)" }
 function Save { [IO.File]::WriteAllLines((Join-Path $res 'results.txt'), [string[]]$lines, (New-Object System.Text.UTF8Encoding $false)) }
 
@@ -46,13 +63,11 @@ try { $mp = Get-MpComputerStatus -ErrorAction Stop; Note "Defender: running mode
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 Copy-Item -LiteralPath $src -Destination $work -Recurse
 $ps = (Get-Process -Id $PID).Path
+Note "Started $(Get-Date -Format 'HH:mm:ss')"
 
 Note ''
 Note '== 1. Plant traces'
-# Output goes to a FILE, never a pipe: the planted 'ping -t' inherits the handle and would keep a pipe open forever
-$plantLog = Join-Path $res 'plant.txt'
-& $ps -NoProfile -ExecutionPolicy Bypass -File "$work\tests\Invoke-TestTraces.ps1" -Plant -IAmInAVM *> $plantLog
-Get-Content -LiteralPath $plantLog -ErrorAction SilentlyContinue | ForEach-Object { Note "  $_" }
+[void](Invoke-Child -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\tests\Invoke-TestTraces.ps1", '-Plant', '-IAmInAVM') -LogName 'plant' -TimeoutSec 180 -Echo)
 Start-Sleep -Seconds 3
 
 $fake  = Join-Path $env:TEMP 'procsweep-test\svchost.exe'
@@ -92,8 +107,8 @@ Check 'scheduled task planted (enabled)' ($before.TaskState -eq 'Ready')
 Note ''
 Note '== 3. ProcSweep -Kill -Fix -Quarantine -Force'
 $out = Join-Path $res 'procsweep'
-& $ps -NoProfile -ExecutionPolicy Bypass -File "$work\ProcSweep.ps1" -Kill -Fix -Quarantine -Force -NoOpen -NoElevate -OutDir $out *> (Join-Path $res 'procsweep-console.txt')
-Note "  ProcSweep exit code: $LASTEXITCODE"
+$code = Invoke-Child -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\ProcSweep.ps1", '-Kill', '-Fix', '-Quarantine', '-Force', '-NoOpen', '-NoElevate', '-OutDir', $out) -LogName 'procsweep-console' -TimeoutSec 900
+Check 'ProcSweep finished in time (exit 0/1/2)' ($code -in 0, 1, 2)
 $runDir = Get-ChildItem -LiteralPath $out -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
 Check 'report folder written' ([bool]$runDir)
 
@@ -117,9 +132,7 @@ Note '== 5. undo.ps1'
 $undo = if ($runDir) { Join-Path $runDir.FullName 'undo.ps1' } else { '' }
 Check 'undo.ps1 written' ([bool]($undo -and (Test-Path -LiteralPath $undo)))
 if ($undo -and (Test-Path -LiteralPath $undo)) {
-    $undoLog = Join-Path $res 'undo.txt'
-    & $ps -NoProfile -ExecutionPolicy Bypass -File $undo *> $undoLog
-    Get-Content -LiteralPath $undoLog -ErrorAction SilentlyContinue | ForEach-Object { Note "  undo: $_" }
+    [void](Invoke-Child -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $undo) -LogName 'undo' -TimeoutSec 180 -Echo)
     Start-Sleep -Seconds 2
     $restored = Get-State
     Check 'undo: file back from quarantine' $restored.FileThere

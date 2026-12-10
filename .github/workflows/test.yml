@@ -27,6 +27,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: End-to-end test (plant traces, kill, fix, quarantine, undo)
+        timeout-minutes: 20
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-SandboxTest.ps1
