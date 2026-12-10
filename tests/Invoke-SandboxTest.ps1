@@ -49,7 +49,10 @@ $ps = (Get-Process -Id $PID).Path
 
 Note ''
 Note '== 1. Plant traces'
-& $ps -NoProfile -ExecutionPolicy Bypass -File "$work\tests\Invoke-TestTraces.ps1" -Plant -IAmInAVM 2>&1 | ForEach-Object { Note "  $_" }
+# Output goes to a FILE, never a pipe: the planted 'ping -t' inherits the handle and would keep a pipe open forever
+$plantLog = Join-Path $res 'plant.txt'
+& $ps -NoProfile -ExecutionPolicy Bypass -File "$work\tests\Invoke-TestTraces.ps1" -Plant -IAmInAVM *> $plantLog
+Get-Content -LiteralPath $plantLog -ErrorAction SilentlyContinue | ForEach-Object { Note "  $_" }
 Start-Sleep -Seconds 3
 
 $fake  = Join-Path $env:TEMP 'procsweep-test\svchost.exe'
@@ -114,7 +117,9 @@ Note '== 5. undo.ps1'
 $undo = if ($runDir) { Join-Path $runDir.FullName 'undo.ps1' } else { '' }
 Check 'undo.ps1 written' ([bool]($undo -and (Test-Path -LiteralPath $undo)))
 if ($undo -and (Test-Path -LiteralPath $undo)) {
-    & $ps -NoProfile -ExecutionPolicy Bypass -File $undo 2>&1 | ForEach-Object { Note "  undo: $_" }
+    $undoLog = Join-Path $res 'undo.txt'
+    & $ps -NoProfile -ExecutionPolicy Bypass -File $undo *> $undoLog
+    Get-Content -LiteralPath $undoLog -ErrorAction SilentlyContinue | ForEach-Object { Note "  undo: $_" }
     Start-Sleep -Seconds 2
     $restored = Get-State
     Check 'undo: file back from quarantine' $restored.FileThere

@@ -56,7 +56,8 @@ if ($Plant) {
     Step 'masquerading svchost.exe in Temp (running)' {
         [void][IO.Directory]::CreateDirectory($dir)
         Copy-Item -LiteralPath "$env:windir\System32\PING.EXE" -Destination $fake -Force
-        Start-Process -FilePath $fake -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden
+        # Redirect to a file so the endless ping never holds the caller's console or pipe handles
+        Start-Process -FilePath $fake -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'ping-out.txt')
     }
     Step 'HKCU Run value' { Set-ItemProperty -LiteralPath $run -Name 'ProcSweepTest' -Value ('"{0}" -n 1 127.0.0.1' -f $fake) }
     Step 'IFEO debugger hijack' {
