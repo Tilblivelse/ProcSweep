@@ -13,7 +13,8 @@
       5. hosts line redirecting www.virustotal.com to 127.0.0.1
       6. Defender path exclusion for %TEMP%\procsweep-test
       7. Hidden scheduled task 'ProcSweepTest' running hidden, encoded PowerShell ('Start-Sleep -Seconds 1; exit')
-    Expected: ProcSweep scores every item >= 70; -Kill -Fix handles them; undo.ps1 restores items 2-7.
+      8. HKCU Chrome policy force-installing a fake extension from a non-store URL
+    Expected: ProcSweep scores every item >= 70; -Kill -Fix handles them; undo.ps1 restores items 2-8.
 
     -Remove deletes all of the above (safe to run repeatedly).
 
@@ -44,6 +45,7 @@ $hosts  = "$env:windir\System32\drivers\etc\hosts"
 $marker = '# procsweep-test'
 $hostLine = "127.0.0.1 www.virustotal.com $marker"
 $task   = 'ProcSweepTest'
+$chromePol = 'HKCU:\Software\Policies\Google\Chrome\ExtensionInstallForcelist'
 $done = 0; $failed = 0
 
 function Step([string]$Name, [scriptblock]$Block) {
@@ -61,7 +63,10 @@ if ($Plant) {
         $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('"{0}" -t 127.0.0.1' -f $fake) }
         if ($r.ReturnValue -ne 0) { throw "Win32_Process.Create returned $($r.ReturnValue)" }
     }
-    Step 'HKCU Run value' { Set-ItemProperty -LiteralPath $run -Name 'ProcSweepTest' -Value ('"{0}" -n 1 127.0.0.1' -f $fake) }
+    Step 'HKCU Run value' {
+        if (-not (Test-Path -LiteralPath $run)) { New-Item -Path $run -Force | Out-Null }   # missing on fresh accounts / CI runners
+        Set-ItemProperty -LiteralPath $run -Name 'ProcSweepTest' -Value ('"{0}" -n 1 127.0.0.1' -f $fake)
+    }
     Step 'IFEO debugger hijack' {
         if (-not (Test-Path -LiteralPath $ifeo)) { New-Item -Path $ifeo -Force | Out-Null }
         Set-ItemProperty -LiteralPath $ifeo -Name 'Debugger' -Value $fake
@@ -81,6 +86,10 @@ if ($Plant) {
         $settings = New-ScheduledTaskSettingsSet -Hidden
         Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
     }
+    Step 'force-installed browser extension policy' {
+        if (-not (Test-Path -LiteralPath $chromePol)) { New-Item -Path $chromePol -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $chromePol -Name '1' -Value 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;https://procsweep-test.invalid/update.xml'
+    }
 } else {
     Write-Host 'Removing test traces...' -ForegroundColor Cyan
     Step 'stop fake svchost' {
@@ -95,6 +104,7 @@ if ($Plant) {
     }
     Step 'Defender exclusion' { Remove-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue }
     Step 'scheduled task' { Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue }
+    Step 'browser extension policy' { Remove-ItemProperty -LiteralPath $chromePol -Name '1' -ErrorAction SilentlyContinue }
     Step 'test folder' { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
 }
 Write-Host ("Done: {0} ok, {1} failed" -f $done, $failed) -ForegroundColor Cyan

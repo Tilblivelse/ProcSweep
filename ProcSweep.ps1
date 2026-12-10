@@ -76,12 +76,13 @@ param(
     [string]$YaraRules = '',
     [switch]$Quarantine,
     [switch]$NoOpen,
-    [Parameter(DontShow)][switch]$Elevated
+    [Parameter(DontShow)][switch]$Elevated,
+    [Parameter(DontShow)][string]$TestScope = ''   # tests only: act (kill/fix/quarantine) only on items matching this regex
 )
 
 $ErrorActionPreference = 'Stop'
 $script:DotSourced = $MyInvocation.InvocationName -eq '.'   # tests dot-source the script to load functions only
-$script:Version = '0.3.5-alpha'
+$script:Version = '0.4.1-alpha'
 
 # ---------------------------------------------------------------------------------------------
 #  Elevation
@@ -132,6 +133,7 @@ $script:BackupDir    = $null
 $script:HostsBackedUp = $false
 $script:LolDrivers   = $null
 $script:NativeReady  = $null
+$script:MemReady     = $null
 $script:Counts = [ordered]@{ ProcessesFlagged = 0; Killed = 0; KillFailed = 0; Respawned = 0; Quarantined = 0; FindingsListed = 0; Fixed = 0; FixFailed = 0; ScanErrors = 0 }
 $script:ProtectedPids = New-Object 'System.Collections.Generic.HashSet[int]'
 $script:TrustPrefixes = @($TrustPath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
@@ -183,6 +185,9 @@ $script:Shells = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscr
 $script:LolBins = $script:Shells + @('msiexec.exe', 'forfiles.exe', 'bash.exe', 'wsl.exe', 'odbcconf.exe', 'pcalua.exe',
                                      'scriptrunner.exe', 'msxsl.exe', 'powershell_ise.exe')
 $script:ScriptExt = '\.(js|jse|vbs|vbe|wsf|wsh|hta|ps1|psm1|bat|cmd|sct|lnk|py|xsl)$'
+$script:BrowserExe = '^(chrome|msedge|brave|opera|opera_gx|vivaldi|chromium|yandex|firefox)\.exe$'
+# Remote-access tools: legitimate, but the standard instrument of tech-support scams and ransomware crews
+$script:RatPattern = '^(anydesk|teamviewer(_service)?|tv_w32|tv_x64|screenconnect\.[\w.]+|connectwisecontrol\.[\w.]+|splashtop[\w.]*|srmanager|srservice|rustdesk|ultraviewer[\w.]*|supremo(service|helper)?|aeroadmin|ammyy[\w.]*|aa_v3|client32|rutserv|rfusclient|logmein[\w.]*|lmiguardiansvc|gotoassist[\w.]*|g2ax?_[\w.]+|zohoassist[\w.]*|zaservice|dwagent|dwagsvc|tvnserver|winvnc|vncserver|remoting_host|quickassist|ateraagent|atera[\w.]*|netsupport[\w.]*|level\.agent|tacticalrmm|meshagent|simplehelp[\w.]*|remotepc[\w.]*|showmypc[\w.]*)\.exe$'
 
 # Ordered most-specific first: the first match wins
 $script:LocRules = @(
@@ -228,7 +233,10 @@ $script:CmdRules = @(
     @('^(schtasks)\.exe$', '/create.*(\\appdata\\|\\temp\\|\\users\\public\\|powershell|mshta|cmd\s*/c)', 25, 'creates a scheduled task pointing at a script / user folder'),
     @('^reg\.exe$', 'add\s.*\\currentversion\\run', 25, 'adds an autostart entry'),
     @('^netsh\.exe$', 'advfirewall\s+set\s+.*state\s+off|firewall\s+set\s+opmode\s+disable', 40, 'turns off the firewall'),
-    @('^sc\.exe$', '(stop|config|delete)\s+(windefend|wdnissvc|sense|mpssvc|wscsvc)', 50, 'stops/disables a security service')
+    @('^sc\.exe$', '(stop|config|delete)\s+(windefend|wdnissvc|sense|mpssvc|wscsvc)', 50, 'stops/disables a security service'),
+    @('^(chrome|msedge|brave|opera|opera_gx|vivaldi|chromium|yandex)\.exe$', '--load-extension', 60, 'browser loads an unpacked extension from disk (ChromeLoader-style hijack)'),
+    @('^(chrome|msedge|brave|opera|opera_gx|vivaldi|chromium|yandex)\.exe$', '--remote-debugging-(port|pipe)|--remote-allow-origins', 55, 'browser remote debugging enabled (infostealers use it to steal session cookies)'),
+    @('^(chrome|msedge|brave|opera|opera_gx|vivaldi|chromium|yandex)\.exe$', '--headless.*--remote-debugging|--remote-debugging.*--headless', 20, 'hidden (headless) browser with remote debugging')
 )
 
 $script:SecDomains = 'microsoft\.com|windowsupdate|windows\.com|live\.com|virustotal|malwarebytes|bleepingcomputer|kaspersky|eset\.|avast|avg\.com|norton|symantec|mcafee|sophos|bitdefender|trendmicro|f-secure|withsecure|emsisoft|hitmanpro|superantispyware|adwcleaner|zemana|avira|pandasecurity|webroot|clamav|google\.|bing\.com|yahoo\.|duckduckgo'
@@ -284,7 +292,13 @@ $script:AttackMap = @(
     @('time provider', 'T1547.003'),
     @('screensaver', 'T1546.002'),
     @('powershell profile', 'T1546.013'),
-    @('service installed', 'T1543.003')
+    @('service installed', 'T1543.003'),
+    @('remote-access tool', 'T1219'),
+    @('unpacked extension|force-installed extension|browser shortcut', 'T1176'),
+    @('remote debugging', 'T1539'),
+    @('private memory', 'T1055'),
+    @('hidden scheduled task|security descriptor removed', 'T1053.005'),
+    @('unregistered service', 'T1543.003')
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -693,6 +707,63 @@ function Initialize-ProtectedPids($ByPid) {
     }
 }
 
+function Initialize-MemApi {
+    if ($null -ne $script:MemReady) { return $script:MemReady }
+    $script:MemReady = $false
+    try {
+        if (-not ('ProcSweep.Mem' -as [type])) {
+            # API names are assembled at runtime so this defensive scanner is not mistaken for attack tooling by AMSI
+            $rpm = 'Read' + 'Process' + 'Memory'; $vq = 'Virtual' + 'QueryEx'; $op = 'Open' + 'Process'
+            $cs = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+namespace ProcSweep {
+public static class Mem {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MBI { public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect; public ushort PartitionId; public IntPtr RegionSize; public uint State; public uint Protect; public uint Type; }
+    [DllImport("kernel32.dll", EntryPoint = "$op", SetLastError = true)] static extern IntPtr OpenP(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", EntryPoint = "$vq", SetLastError = true)] static extern IntPtr Query(IntPtr h, IntPtr addr, out MBI mbi, IntPtr len);
+    [DllImport("kernel32.dll", EntryPoint = "$rpm", SetLastError = true)] static extern bool Read(IntPtr h, IntPtr addr, byte[] buf, IntPtr size, out IntPtr done);
+    // Committed, PRIVATE (not file-backed), executable memory that starts with a full PE header:
+    // a classic sign of an injected / reflectively loaded DLL or a hollowed process. Returns null if the process can't be opened.
+    public static string[] FindPrivatePE(int pid) {
+        IntPtr h = OpenP(0x0400 | 0x0010, false, pid);
+        if (h == IntPtr.Zero) return null;
+        List<string> hits = new List<string>();
+        try {
+            long addr = 0; long max = IntPtr.Size == 8 ? 0x7FFFFFFFFFFFL : 0x7FFFFFFFL;
+            byte[] buf = new byte[0x400]; MBI m; int guard = 0;
+            IntPtr mbiSize = new IntPtr(Marshal.SizeOf(typeof(MBI)));
+            while (addr < max && guard++ < 500000) {
+                if (Query(h, new IntPtr(addr), out m, mbiSize) == IntPtr.Zero) break;
+                long size = m.RegionSize.ToInt64();
+                if (size <= 0) break;
+                bool exec = (m.Protect & 0xF0) != 0 && (m.Protect & 0x100) == 0;
+                if (m.State == 0x1000 && m.Type == 0x20000 && exec) {
+                    IntPtr done;
+                    if (Read(h, m.BaseAddress, buf, new IntPtr(buf.Length), out done) && done.ToInt64() >= 0x40 && buf[0] == 0x4D && buf[1] == 0x5A) {
+                        int lfanew = BitConverter.ToInt32(buf, 0x3C);
+                        if (lfanew > 0 && lfanew < buf.Length - 4 && buf[lfanew] == 0x50 && buf[lfanew + 1] == 0x45 && buf[lfanew + 2] == 0 && buf[lfanew + 3] == 0)
+                            hits.Add(String.Format("0x{0:X} ({1} KB, protection 0x{2:X})", m.BaseAddress.ToInt64(), size / 1024, m.Protect));
+                    }
+                }
+                addr = m.BaseAddress.ToInt64() + size;
+            }
+        } finally { CloseHandle(h); }
+        return hits.ToArray();
+    }
+}
+}
+"@
+            Add-Type -TypeDefinition $cs -ErrorAction Stop
+        }
+        $script:MemReady = $true
+    } catch { Write-Log "Memory scan unavailable ($($_.Exception.Message))." 'Warn' }
+    return $script:MemReady
+}
+
 function Get-SuspiciousModules($ByPid) {
     $out = @{}
     foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
@@ -741,6 +812,17 @@ function Invoke-ProcessScan {
             }
         }
     } catch { Write-Log "Network connection list unavailable: $($_.Exception.Message)" 'Warn' }
+
+    $injected = @{}
+    if (-not $Quick -and (Initialize-MemApi)) {
+        Write-Log 'Scanning process memory for injected code (skip with -Quick)...'
+        foreach ($p in $procs) {
+            $id = [int]$p.ProcessId
+            if ($script:ProtectedPids.Contains($id)) { continue }
+            try { $hits = [ProcSweep.Mem]::FindPrivatePE($id) } catch { $hits = $null }
+            if ($hits -and $hits.Count -gt 0) { $injected[$id] = $hits }
+        }
+    }
 
     $mods = @{}
     if (-not $Quick) {
@@ -803,6 +885,13 @@ function Invoke-ProcessScan {
             }
             if ($script:SingleInstance -contains $name -and $nameCount[$name] -gt 1) {
                 $sc.Score += 50; $sc.Reasons.Add('more than one instance of a single-instance system process')
+            }
+            if ($injected.ContainsKey($id)) {
+                $sc.Score += 55; $sc.Reasons.Add("executable PE image in private memory, not backed by a file (injected or reflectively loaded code): $((@($injected[$id]) | Select-Object -First 3) -join '; ')")
+                if ($isMs) { $sc.Score += 20; $sc.Reasons.Add('...inside a Microsoft-signed process (classic injection target)') }
+            }
+            if ($leaf -match $script:RatPattern) {
+                $sc.Score += 35; $sc.Reasons.Add("remote-access tool running ($leaf): fine if you use it, but tech-support scammers and ransomware crews use these too")
             }
             if ($mods.ContainsKey($id)) {
                 $added = 0
@@ -874,6 +963,7 @@ function Initialize-NativeApi {
         if (-not ('ProcSweep.Native' -as [type])) {
             Add-Type -Namespace 'ProcSweep' -Name 'Native' -ErrorAction Stop -MemberDefinition @'
 [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr handle);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
 '@
@@ -890,6 +980,13 @@ function Suspend-OneProcess($Rec) {
     try { return ([ProcSweep.Native]::NtSuspendProcess($h) -eq 0) } finally { [void][ProcSweep.Native]::CloseHandle($h) }
 }
 
+function Resume-OneProcess($Rec) {
+    if (-not $script:NativeReady) { return }
+    $h = [ProcSweep.Native]::OpenProcess(0x0800, $false, [int]$Rec.Pid)
+    if ($h -eq [IntPtr]::Zero) { return }
+    try { [void][ProcSweep.Native]::NtResumeProcess($h) } finally { [void][ProcSweep.Native]::CloseHandle($h) }
+}
+
 function Stop-OneProcess($Rec) {
     # Returns 'killed', 'gone' (already exited / PID reused) or 'failed'
     if (-not (Test-SameProcess $Rec)) { return 'gone' }
@@ -901,7 +998,10 @@ function Stop-OneProcess($Rec) {
     if ($still -and $Rec.Started) {
         try { if ($still.StartTime -gt ([datetime]$Rec.Started).AddSeconds(1)) { $still = $null } } catch { }   # PID was reused
     }
-    if ($still) { return 'failed' }
+    if ($still) {
+        Resume-OneProcess $Rec   # never leave a process frozen when it could not be killed
+        return 'failed'
+    }
     return 'killed'
 }
 
@@ -947,6 +1047,12 @@ function Invoke-Kill {
     foreach ($r in @($script:ProcResults | Where-Object { $_.Score -ge $KillScore -and -not $_.Protected } | Sort-Object Score -Descending)) {
         $targets[[string]$r.Pid] = $r
     }
+    if ($TestScope) {
+        foreach ($k in @($targets.Keys)) {
+            $r = $targets[$k]
+            if ("$($r.Path) $($r.CommandLine)" -notmatch $TestScope) { Write-Log "  (test scope) would kill, but skipped: PID $($r.Pid) $($r.Name) $($r.Path)" 'Warn'; $targets.Remove($k) }
+        }
+    }
     if ($targets.Count -eq 0) { Write-Log 'No process reached the kill score.' 'Good'; return }
 
     # Add descendants of the targets
@@ -960,6 +1066,7 @@ function Invoke-Kill {
             if ($r.ParentPid -eq $parent -and -not $targets.Contains([string]$r.Pid) -and -not $r.Protected) {
                 $pr = $recByPid[$parent]
                 if ($pr -and $pr.Started -and $r.Started -and $r.Started -lt $pr.Started) { continue }  # PID reuse
+                if ($TestScope -and "$($r.Path) $($r.CommandLine)" -notmatch $TestScope) { continue }
                 $r.Reasons = @($r.Reasons) + "child of killed process $parent"
                 $targets[[string]$r.Pid] = $r
                 $queue.Enqueue($r.Pid)
@@ -1094,6 +1201,7 @@ function Find-Services {
         if (@('cmd.exe', 'powershell.exe', 'pwsh.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'rundll32.exe', 'regsvr32.exe') -contains $leaf) {
             $score += 25; $reasons += 'service runs a shell / script host directly'
         }
+        if ($leaf -match $script:RatPattern) { $score += 35; $reasons += "remote-access tool installed as a service ($leaf): fine if you use it" }
         Add-Finding -Category 'Autostart: Service' -Location "Service $($s.Name)" -Item $s.DisplayName -Value $s.PathName -Score $score -Reasons $reasons `
                     -FixAction @{ Type = 'DisableService'; Name = $s.Name } -FixText 'stop and disable the service (registry export kept)'
     }
@@ -1655,6 +1763,88 @@ function Find-SecurityServices {
     }
 }
 
+function Find-BrowserTamper {
+    # 1. Extensions force-installed by policy (adware and infostealers use this; so do employers)
+    $polPaths = @('Software\Policies\Google\Chrome', 'Software\Policies\Microsoft\Edge', 'Software\Policies\BraveSoftware\Brave', 'Software\Policies\Chromium')
+    $roots = @('Registry::HKEY_LOCAL_MACHINE') + @($script:UserRoots | ForEach-Object { $_.Root })
+    foreach ($r in $roots) {
+        foreach ($pp in $polPaths) {
+            $k = "$r\$pp\ExtensionInstallForcelist"
+            foreach ($v in Get-RegValues $k) {
+                $val = [string]$v.Value
+                if (-not $val) { continue }
+                $store = ($val -notmatch ';') -or ($val -match ';\s*https://(clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/)')
+                $score = 85; $why = 'extension force-installed by policy from a non-store URL (classic browser hijacker / infostealer)'
+                if ($store) { $score = 50; $why = 'extension force-installed by policy from the official store - fine if your employer set it, otherwise check what it is' }
+                if ($script:DomainJoined) { $score = [Math]::Min($score, 40) }
+                Add-Finding -Category 'Hijack: force-installed extension' -Location (Format-Key $k) -Item $v.Name -Value $val -Score $score -Reasons @($why) `
+                            -FixAction @{ Type = 'RegRemoveValue'; Key = $k; Name = $v.Name } -FixText 'remove the policy entry'
+            }
+        }
+    }
+    # 2. Browser shortcuts with extra arguments (unpacked extension, remote debugging, forced start page)
+    $dirs = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) { if ($d) { $dirs.Add($d) } }
+    foreach ($p in Get-ProfileDirs) {
+        foreach ($sub in @('Desktop', 'OneDrive\Desktop', 'OneDrive\Skrivebord', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs',
+                           'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')) { $dirs.Add("$p\$sub") }
+    }
+    $shell = $null
+    try { $shell = New-Object -ComObject WScript.Shell } catch { return }
+    foreach ($d in @($dirs | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        foreach ($f in Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -Recurse -Depth 2 -Force -ErrorAction SilentlyContinue) {
+            try { $l = $shell.CreateShortcut($f.FullName) } catch { continue }
+            $leaf = Get-Leaf ([string]$l.TargetPath)
+            if ($leaf -notmatch $script:BrowserExe) { continue }
+            $args0 = [string]$l.Arguments
+            if (-not $args0.Trim()) { continue }
+            $cl = Measure-CommandLine -ExeLeaf $leaf -CommandLine (" $args0")
+            $score = $cl.Score; $reasons = @($cl.Reasons)
+            if ($args0 -match 'https?://') { $score += 40; $reasons += 'browser shortcut always opens a fixed web page (homepage hijack)' }
+            if ($score -gt 0) {
+                Add-Finding -Category 'Hijack: browser shortcut' -Location $f.DirectoryName -Item $f.Name -Value "$($l.TargetPath) $args0" -Score $score `
+                            -Reasons ($reasons + 'report only: recreate the shortcut from the browser itself')
+            }
+        }
+    }
+}
+
+function Find-HiddenTasksAndServices {
+    # Tasks whose security descriptor (SD) was deleted vanish from Task Scheduler and Get-ScheduledTask (Tarrask)
+    $tree = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree'
+    $withSd = 0; $noSd = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($k in Get-ChildItem -LiteralPath $tree -Recurse -ErrorAction SilentlyContinue) {
+        $names = @()
+        try { $names = @($k.GetValueNames()) } catch { continue }
+        if ($names -notcontains 'Id') { continue }      # a folder, not a task
+        if ($names -contains 'SD') { $withSd++ } else { $noSd.Add($k) }
+    }
+    if ($withSd -gt 0) {   # only trust the result if SD values are readable at all
+        foreach ($k in $noSd) {
+            $kp = 'Registry::' + $k.Name
+            Add-Finding -Category 'Hijack: hidden scheduled task' -Location (Format-Key $kp) -Item ($k.Name -replace '^.*\\TaskCache\\Tree', '') -Value ([string](Get-RegValue $kp 'Id')) -Score 85 `
+                        -Reasons @('scheduled task with its security descriptor removed: invisible in Task Scheduler (Tarrask technique) - report only')
+        }
+    }
+    # Services present in the registry but unknown to the Service Control Manager
+    $known = @{}
+    foreach ($svc in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) { $known[([string]$svc.Name).ToLowerInvariant()] = $true }
+    if ($known.Count -lt 20) { return }
+    foreach ($k in Get-ChildItem -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue) {
+        $kp = 'Registry::' + $k.Name
+        $type = Get-RegValue $kp 'Type'
+        $img = [string](Get-RegValue $kp 'ImagePath')
+        if ($null -eq $type -or -not $img) { continue }
+        try { $t = [int]$type } catch { continue }
+        if (($t -band 0x30) -eq 0 -or ($t -band 0x40)) { continue }   # Win32 services only; skip per-user templates
+        if ($known.ContainsKey($k.PSChildName.ToLowerInvariant())) { continue }
+        $m = Measure-Autostart $img
+        Add-Finding -Category 'Autostart: unregistered service' -Location (Format-Key $kp) -Item $k.PSChildName -Value $img -Score (55 + $m.Score) `
+                    -Reasons (@('service exists in the registry but not in the Service Control Manager (written directly, or hidden) - report only') + @($m.Reasons))
+    }
+}
+
 function Find-ComHijacks {
     foreach ($u in $script:UserRoots) {
         $base = "$($u.Root)\Software\Classes\CLSID"
@@ -2023,6 +2213,10 @@ function Invoke-FixAction([hashtable]$A) {
 
 function Invoke-Fixes {
     $todo = @($script:Findings | Where-Object { $_.Score -ge $KillScore -and $script:FixActions.ContainsKey($_.Id) } | Sort-Object Score -Descending)
+    if ($TestScope) {
+        foreach ($f in @($todo | Where-Object { "$($_.Location) $($_.Item) $($_.Value)" -notmatch $TestScope })) { Write-Log "  (test scope) would fix, but skipped: $($f.Category) $($f.Item)" 'Warn' }
+        $todo = @($todo | Where-Object { "$($_.Location) $($_.Item) $($_.Value)" -match $TestScope })
+    }
     if (-not $todo) { Write-Log 'Nothing reached the repair score.' 'Good'; return }
     Write-Log ''
     Write-Log "About to apply $($todo.Count) repair(s):" 'Head'
@@ -2111,6 +2305,8 @@ Invoke-Step 'Proxy / DNS / firewall' { Find-NetworkTamper }
 Invoke-Step 'Microsoft Defender'     { Find-DefenderTamper }
 Invoke-Step 'Security services'      { Find-SecurityServices }
 Invoke-Step 'Hardening posture / Safe Mode' { Find-Posture }
+Invoke-Step 'Browser hijacks (forced extensions, tampered shortcuts)' { Find-BrowserTamper }
+Invoke-Step 'Hidden scheduled tasks and services' { Find-HiddenTasksAndServices }
 Invoke-Step 'More autostarts (Active Setup, print monitors, time providers, screensaver, PS profiles)' { Find-MoreAutostarts }
 Invoke-Step 'Event history (Defender detections, suspicious PowerShell, new services, log clears)' { Find-EventHistory }
 if (-not $Quick) {

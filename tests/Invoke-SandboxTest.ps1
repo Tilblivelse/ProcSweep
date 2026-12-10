@@ -76,6 +76,7 @@ $run   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $ifeo  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\procsweep-test-target.exe'
 $pol   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
 $hosts = "$env:windir\System32\drivers\etc\hosts"
+$chromePol = 'HKCU:\Software\Policies\Google\Chrome\ExtensionInstallForcelist'
 function Get-State {
     $exclusions = @()
     try { $exclusions = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) } catch { }
@@ -89,6 +90,7 @@ function Get-State {
         Hosts     = [bool](Select-String -LiteralPath $hosts -SimpleMatch '# procsweep-test' -Quiet)
         Exclusion = $exclusions -contains $dir
         TaskState = if ($task) { [string]$task.State } else { 'missing' }
+        ExtPolicy = [bool](Get-ItemProperty -LiteralPath $chromePol -Name '1' -ErrorAction SilentlyContinue)
     }
 }
 
@@ -103,11 +105,12 @@ Check 'hosts redirect planted' $before.Hosts
 $defenderOk = $before.Exclusion
 if ($defenderOk) { Check 'Defender exclusion planted' $true } else { Skip 'Defender exclusion planted' 'Defender not available here' }
 Check 'scheduled task planted (enabled)' ($before.TaskState -eq 'Ready')
+Check 'forced browser extension planted' $before.ExtPolicy
 
 Note ''
-Note '== 3. ProcSweep -Kill -Fix -Quarantine -Force'
+Note '== 3. ProcSweep -Kill -Fix -Quarantine -Force (actions limited to the planted traces; everything else is only reported)'
 $out = Join-Path $res 'procsweep'
-$code = Invoke-Child -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\ProcSweep.ps1", '-Kill', '-Fix', '-Quarantine', '-Force', '-NoOpen', '-NoElevate', '-OutDir', $out) -LogName 'procsweep-console' -TimeoutSec 900
+$code = Invoke-Child -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\ProcSweep.ps1", '-Kill', '-Fix', '-Quarantine', '-Force', '-NoOpen', '-NoElevate', '-OutDir', $out, '-TestScope', 'procsweep-test|ProcSweepTest|virustotal|DisableTaskMgr') -LogName 'procsweep-console' -TimeoutSec 900
 Check 'ProcSweep finished in time (exit 0/1/2)' ($code -in 0, 1, 2)
 $runDir = Get-ChildItem -LiteralPath $out -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
 Check 'report folder written' ([bool]$runDir)
@@ -123,6 +126,7 @@ Check 'DisableTaskMgr removed' (-not $after.TaskMgr)
 Check 'hosts redirect removed' (-not $after.Hosts)
 if ($defenderOk) { Check 'Defender exclusion removed' (-not $after.Exclusion) } else { Skip 'Defender exclusion removed' 'not planted' }
 Check 'scheduled task disabled' ($after.TaskState -eq 'Disabled')
+Check 'forced browser extension removed' (-not $after.ExtPolicy)
 $q = $null
 if ($runDir) { $q = Get-ChildItem -LiteralPath (Join-Path $runDir.FullName 'backup\quarantine') -Filter '*.bin' -ErrorAction SilentlyContinue }
 Check 'quarantine holds a <sha256>.bin' ([bool]$q)
@@ -142,6 +146,7 @@ if ($undo -and (Test-Path -LiteralPath $undo)) {
     Check 'undo: hosts redirect back' $restored.Hosts
     if ($defenderOk) { Check 'undo: Defender exclusion back' $restored.Exclusion } else { Skip 'undo: Defender exclusion back' 'not planted' }
     Check 'undo: scheduled task enabled again' ($restored.TaskState -eq 'Ready')
+    Check 'undo: forced browser extension back' $restored.ExtPolicy
 }
 
 Note ''

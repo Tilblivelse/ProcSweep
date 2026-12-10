@@ -8,13 +8,13 @@ It is inspired by tools like RKill, but takes a different approach: preview firs
 
 ## What it checks
 
-**Processes.** Broken, missing or untrusted signatures. Running from Temp, AppData roots, Public, the Recycle Bin or alternate data streams. System-binary masquerading and look-alike names. Wrong parents for system processes. Office/PDF apps spawning shells. Encoded or downloading PowerShell. LOLBin abuse (mshta, regsvr32, certutil, rundll32, bitsadmin, wmic). Ransomware commands (shadow-copy deletion, log wiping). Unsigned DLLs loaded from user folders. Internet connections.
+**Processes.** Injected code (executable PE images in private, file-less memory). Broken, missing or untrusted signatures. Running from Temp, AppData roots, Public, the Recycle Bin or alternate data streams. System-binary masquerading and look-alike names. Wrong parents for system processes. Office/PDF apps spawning shells. Encoded or downloading PowerShell. LOLBin abuse (mshta, regsvr32, certutil, rundll32, bitsadmin, wmic). Ransomware commands (shadow-copy deletion, log wiping). Unsigned DLLs loaded from user folders. Browsers started with remote debugging or unpacked extensions (cookie theft, ChromeLoader). Remote-access tools (AnyDesk, ScreenConnect, Quick Assist...). Internet connections.
 
-**Persistence.** Run/RunOnce keys (all loaded users), Startup folders, scheduled tasks, services, drivers, WMI event subscriptions, IFEO debugger hijacks, SilentProcessExit, accessibility backdoors (sethc, utilman), Winlogon Shell/Userinit/Taskman, AppInit/AppCert DLLs, BootExecute, LSA packages, netsh helpers, Active Setup, print monitors, time providers, screensavers, PowerShell profiles, per-user COM hijacks, recently dropped executables.
+**Persistence.** Run/RunOnce keys (all loaded users), Startup folders, scheduled tasks, services, drivers, WMI event subscriptions, IFEO debugger hijacks, SilentProcessExit, accessibility backdoors (sethc, utilman), Winlogon Shell/Userinit/Taskman, AppInit/AppCert DLLs, BootExecute, LSA packages, netsh helpers, Active Setup, print monitors, time providers, screensavers, PowerShell profiles, per-user COM hijacks, hidden scheduled tasks (deleted security descriptor), services hidden from the Service Control Manager, recently dropped executables.
 
 **History.** Microsoft Defender detections (30 days), script blocks PowerShell itself logged as suspicious, services installed in the last 7 days, cleared event logs.
 
-**Tampering.** Task Manager/Regedit/CMD policies, Defender policies, exclusions and real-time protection, file associations, hosts file, proxy/PAC, DNS, firewall, UAC, test signing, security services, deleted Safe Mode keys.
+**Tampering.** Task Manager/Regedit/CMD policies, Defender policies, exclusions and real-time protection, file associations, hosts file, proxy/PAC, DNS, firewall, UAC, test signing, security services, deleted Safe Mode keys, force-installed browser extensions, tampered browser shortcuts.
 
 **Hardening posture.** Microsoft vulnerable-driver blocklist, memory integrity (HVCI), LSA protection.
 

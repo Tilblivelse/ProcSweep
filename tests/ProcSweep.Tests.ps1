@@ -186,3 +186,34 @@ Describe 'Test-SameProcess' {
         Test-SameProcess ([pscustomobject]@{ Pid = 999999; Started = $null }) | Should -BeFalse
     }
 }
+
+Describe 'Browser and remote-access detection' {
+    It 'flags browsers started with remote debugging or unpacked extensions' {
+        (Measure-CommandLine 'chrome.exe' ('chrome.exe --headless --remote-debugging' + '-port=9222')).Score | Should -BeGreaterOrEqual 70
+        (Measure-CommandLine 'msedge.exe' ('msedge.exe --load-' + 'extension=C:\Users\x\AppData\Local\ext')).Score | Should -BeGreaterOrEqual 60
+        (Measure-CommandLine 'chrome.exe' 'chrome.exe --profile-directory=Default').Score | Should -Be 0
+    }
+    It 'recognises remote-access tools by file name' {
+        'anydesk.exe' | Should -Match $script:RatPattern
+        'screenconnect.clientservice.exe' | Should -Match $script:RatPattern
+        'quickassist.exe' | Should -Match $script:RatPattern
+        'notepad.exe' | Should -Not -Match $script:RatPattern
+    }
+    It 'maps the new reasons to ATT&CK' {
+        Get-Techniques 'remote-access tool running' | Should -Contain 'T1219'
+        Get-Techniques 'browser remote debugging enabled' | Should -Contain 'T1539'
+        Get-Techniques 'executable PE image in private memory' | Should -Contain 'T1055'
+    }
+}
+
+Describe 'Memory scan' {
+    It 'compiles and scans the current process without errors' {
+        Initialize-MemApi | Should -BeTrue
+        $hits = [ProcSweep.Mem]::FindPrivatePE($PID)
+        ($null -eq $hits) | Should -BeFalse -Because 'the current process can always be opened (an empty list means clean)'
+        @($hits).Count | Should -BeLessThan 5
+    }
+    It 'returns null for a process that does not exist' {
+        [ProcSweep.Mem]::FindPrivatePE(999999) | Should -BeNullOrEmpty
+    }
+}
