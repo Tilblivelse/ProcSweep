@@ -82,7 +82,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:DotSourced = $MyInvocation.InvocationName -eq '.'   # tests dot-source the script to load functions only
-$script:Version = '0.5.0-beta'
+$script:Version = '0.5.1-beta'
 
 # ---------------------------------------------------------------------------------------------
 #  Elevation
@@ -1351,6 +1351,7 @@ function Invoke-YaraFindings {
 function Invoke-HashLookup {
     $key = $env:MALWAREBAZAAR_KEY
     if (-not $key) { Write-Log '-HashLookup needs a free abuse.ch Auth-Key in the MALWAREBAZAAR_KEY user environment variable. Skipped.' 'Warn'; return }
+    if ($key -notmatch '^[A-Za-z0-9_-]{20,128}$') { Write-Log 'MALWAREBAZAAR_KEY does not look like a real abuse.ch Auth-Key (placeholder?). Hash lookup skipped; nothing was sent.' 'Warn'; return }
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
     $list = @($script:ProcResults | Where-Object { $_.Sha256 -and $_.Score -ge $ReportScore } | Sort-Object Score -Descending | Select-Object -First 25)
     if (-not $list) { return }
@@ -1985,7 +1986,9 @@ function Find-EventHistory {
         $skipIds = @{}
         foreach ($e in $raw) {
             $txt = [string]$e.Properties[2].Value
-            if ($e.ProcessId -eq $PID -or [string]$e.Properties[4].Value -eq $PSCommandPath -or
+            $oneLine = ($txt.Trim() -notmatch '[\r\n;|&]' -or $txt.Trim() -match '^&\s*\{?[^;|\r\n]*\}?$')
+            $launchesUs = $oneLine -and $txt -match '-File\s+("[^"]*ProcSweep\.ps1"|''[^'']*ProcSweep\.ps1''|\S*ProcSweep\.ps1)' -and $txt -notmatch 'iex|invoke-expressi[o]n|downl[o]ad|-enc'
+            if ($e.ProcessId -eq $PID -or [string]$e.Properties[4].Value -eq $PSCommandPath -or $launchesUs -or
                 $txt -match '\$__cmdletization_|# \.EXTERNALHELP MSFT_|\$script:ClassName') {
                 $skipIds[[string]$e.Properties[3].Value] = $true
             }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1-beta
+- The one-line command that starts ProcSweep is no longer reported as suspicious PowerShell (PowerShell logs `-ExecutionPolicy Bypass` itself). Longer or chained commands are still reported.
+- `-HashLookup` refuses placeholder or malformed keys instead of sending them.
+- README: optional engines described as setup steps, not a copy-paste command.
+
 ## 0.5.0-beta
 - Promoted to beta: report-only runs on a real Windows 11 PC show no false alarms from the 0.4 detection, and the end-to-end test (kill, fix, quarantine, undo) passes on a fresh Windows VM via GitHub Actions.
 - README: beta status and test badge.

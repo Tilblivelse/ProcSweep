@@ -66,11 +66,11 @@ powershell -ExecutionPolicy Bypass -File .\ProcSweep.ps1 -Kill -Fix
 | `-YaraPath` | | Path to `yara64.exe` |
 | `-YaraRules` | | Path to a `.yar` rules file or compiled `.yarc` |
 
-```powershell
-# Full run with YARA (files + process memory) and hash reputation
-[Environment]::SetEnvironmentVariable('MALWAREBAZAAR_KEY', '<your key>', 'User')   # once, then open a new window
-powershell -ExecutionPolicy Bypass -File .\ProcSweep.ps1 -HashLookup -YaraPath C:\Tools\yara64.exe -YaraRules C:\Tools\yara-rules-core.yar
-```
+**Optional extra engines** (both off by default):
+
+- *Hash reputation:* get a free Auth-Key at [auth.abuse.ch](https://auth.abuse.ch), then store it once as a user environment variable named `MALWAREBAZAAR_KEY` (Windows Settings > System > About > Advanced system settings > Environment Variables), open a new window and add `-HashLookup`. Only file hashes are sent.
+- *YARA:* download `yara64.exe` from the [YARA releases](https://github.com/VirusTotal/yara/releases) and a rule set such as YARA Forge core, then add `-YaraPath <path to yara64.exe> -YaraRules <path to rules .yar>`.
+
 
 Refresh the driver list with `tools\Update-Intel.ps1`.
 
